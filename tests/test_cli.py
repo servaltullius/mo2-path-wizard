@@ -1,4 +1,5 @@
 import io
+import os
 import subprocess
 import sys
 import unittest
@@ -102,6 +103,23 @@ class TestCli(unittest.TestCase):
             [sys.executable, "-c", code], capture_output=True, text=True, env={"PYTHONPATH": src}, check=True
         )
         self.assertEqual("False", out.stdout.strip())
+
+    def test_korean_output_survives_a_pipe_that_cannot_encode_it(self) -> None:
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        with TemporaryDirectory() as td:
+            ini = Path(td) / "ModOrganizer.ini"
+            (ini.parent / "mods").mkdir()
+            ini.write_text("[General]\ngameName=Skyrim Special Edition\n", encoding="utf-8")
+            for args, code, text in (
+                (["--help"], 0, "모드팩"),
+                (["--ini", str(ini), "--dry-run"], 0, "변경 없음"),
+                (["--dry-run"], 1, "필수입니다"),
+            ):
+                with self.subTest(args=args):
+                    command = [sys.executable, "-m", "mo2_path_wizard", *args]
+                    done = subprocess.run(command, env=env, capture_output=True, check=False)
+                    self.assertEqual(code, done.returncode, done.stderr)
+                    self.assertIn(text, (done.stdout + done.stderr).decode("utf-8"))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import sys
 from pathlib import Path
 
+from . import __version__
 from .discovery import discover_from_root
 from .external import describe_changes
 from .mo2proc import check_mo2_status
@@ -15,6 +18,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="mo2-path-wizard",
         description="MO2(Mod Organizer 2) ModOrganizer.ini 경로/Executables 자동 패처",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--root", type=Path, default=None, help="모드팩 루트 폴더(자동 탐지)")
     parser.add_argument("--ini", type=Path, default=None, help="ModOrganizer.ini 경로(직접 지정)")
     parser.add_argument(
@@ -34,6 +38,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="tools/Tool 폴더 경로(선택). 외부 툴 경로가 깨졌을 때 매핑에 사용",
+    )
+    parser.add_argument(
+        "--original",
+        type=Path,
+        default=None,
+        help="이 모드팩을 복사하거나 옮기기 전의 폴더. 자동으로 구분하지 못할 때 지정",
     )
     parser.add_argument(
         "--auto-add-missing",
@@ -106,7 +116,20 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _prepare_output() -> None:
+    """한글을 표현하지 못하는 출력(영어 Windows에서 파일이나 다른 프로그램으로 넘길 때)은 UTF-8로 쓴다."""
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        try:
+            "가".encode(stream.encoding)
+        except (UnicodeEncodeError, LookupError):
+            stream.reconfigure(encoding="utf-8")
+        stream.reconfigure(errors="backslashreplace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _prepare_output()
     args = _build_parser().parse_args(argv)
 
     if args.ini is None and args.root is None:
@@ -161,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_auto_add_titles.append("Nemesis")
 
     options = PatchOptions(
+        original_root=args.original,
         apply_arg_presets=args.apply_arg_presets,
         overwrite_existing_args=args.overwrite_args,
         auto_add_missing=args.auto_add_missing,
@@ -198,6 +222,11 @@ def main(argv: list[str] | None = None) -> int:
         print("[실행 파일이 없는 항목] MO2에서 경로를 확인하거나 항목을 정리해 주세요.")
         for e in report.missing_binaries:
             print(f"- {e.index}. {e.title}: {e.binary}")
+        print()
+    if report.original_candidates:
+        print("[확인 필요] 아래 폴더를 가리키는 경로는 바꾸지 않았습니다. 이 모드팩을 복사하거나 옮기기 전의 폴더면 다음 옵션을 붙여 다시 실행해 주세요.")
+        for folder in report.original_candidates:
+            print(f'- --original "{folder}"')
         print()
     print(report.summary)
 

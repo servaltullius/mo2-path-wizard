@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 
@@ -42,3 +44,24 @@ def write_file(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def write_backup(path: Path, data: bytes) -> Path:
+    """path 옆에 백업을 만들고 그 경로를 돌려준다. 이미 있거나 동시에 만드는 백업은 덮어쓰지 않는다."""
+    stamp = f".bak.{datetime.now():%Y%m%d-%H%M%S}"
+    for suffix in itertools.chain((".bak", stamp), (f"{stamp}-{n}" for n in itertools.count(2))):
+        backup = path.with_name(path.name + suffix)
+        try:
+            backup.open("xb").close()  # 이름부터 차지한다
+        except FileExistsError:
+            continue
+        break
+    try:
+        write_file(backup, data)
+    except BaseException:
+        try:
+            backup.unlink()  # 방금 만든 빈 파일이다
+        except OSError:
+            pass
+        raise
+    return backup

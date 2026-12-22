@@ -9,10 +9,11 @@ MO2(Mod Organizer 2) 모드팩(특히 Stock Game 구성)에서 **깨진 경로/�
   - `[Settings]`의 `download_directory`, `mod_directory`, `cache_directory`, `profiles_directory`, `overwrite_directory`(`%BASE_DIR%` 값은 그대로 둠)
   - `[recentDirectories]`, `[Plugins]`에 저장된 경로
 - **옛 위치 자동 추론**: INI·설정 파일에 남은 옛 경로의 뒷부분(예: `mods\SKSE\...`, `Stock Game\Data`)이 새 모드팩 아래에 실제로 있는지 보고, 모드팩이 어디서 어디로 옮겨졌는지 알아냅니다. `base_directory`가 없는 포터블 모드팩도 처리합니다.
-  - 옛 폴더가 아직 남아 있으면(모드팩 밖의 툴 폴더 등) 일부러 쓰는 경로일 수 있어 바꾸지 않습니다.
-  - 디스크에 따로 있는 다른 모드팩의 경로는 바꾸지 않고 알려 줍니다. 그것이 이 모드팩을 복사한 원본이면, 원본 폴더의 이름을 잠시 바꾸고 다시 적용하세요.
+  - 옛 폴더와 그 안의 파일이 아직 있으면(모드팩 밖의 툴 폴더 등) 일부러 쓰는 경로일 수 있어 바꾸지 않습니다.
+  - 디스크에 따로 있는 다른 모드팩의 경로는 바꾸지 않고 알려 줍니다. 이 모드팩을 복사하거나 옮기기 전의 폴더인지 구분할 수 없으면 GUI에 `원래 폴더` 칸이 나타납니다. 그 폴더가 있으면 고르고, 없으면 그대로 두세요(CLI: `--original "원래 폴더"`).
   - 이름이 비슷한 다른 폴더(`D:\Pack`와 `D:\Pack - Outputs`)는 구분합니다.
 - **툴 설정 파일 갱신**(기본 켜짐): DynDOLOD 프리셋, BodySlide `Config.xml`, Synthesis, BethINI, PGPatcher, SSE-AT, zEdit, CAO, Pandora, ESLifier 설정에 남은 옛 경로를 고칩니다.
+  - 쓸 수 없는 파일(읽기 전용, 다른 프로그램이 사용 중)이 있으면 아무것도 바꾸지 않고 알려 줍니다.
   - 각 파일 옆에 `.bak` 백업을 만들고, 툴이 실행할 때마다 다시 만드는 출력물(DynDOLOD Export, xLODGen 지형 스크립트, 로그)은 건드리지 않습니다.
   - 다른 모드팩을 가리키는 경로(예: zEdit의 다른 프로필)는 바꾸지 않습니다. SSE-AT처럼 API 키가 든 파일은 내용을 출력하지 않습니다.
   - 끄려면 `--no-external-configs`(GUI: `툴 설정 파일 ... 옛 경로도 고치기` 해제)

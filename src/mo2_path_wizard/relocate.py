@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .paths import is_under, join_segments, mentions_path, split_segments, to_posix
+from .paths import continues_path, is_under, join_segments, mentions_path, split_segments, to_posix
 
 
 # 어느 모드팩에나 있는 흔한 폴더 이름은 '같은 폴더'라는 근거가 되지 못한다.
@@ -23,6 +23,10 @@ _GENERIC_NAMES = frozenset(
     {"tools", "tool", "mods", "data", "game", "stock game", "stockgame", "game root", "gameroot",
      "profiles", "downloads", "overwrite", "mo2", "modorganizer", "skyrim special edition"}
 )
+
+
+# 모드팩 폴더 바로 아래에 MO2를 따로 두는 구성에서 쓰는 이름
+_MO2_SUBDIRS = ("MO2", "ModOrganizer", "ModOrganizer2", "Mod Organizer", "Mod Organizer 2")
 
 
 def _distinct_name(name: str) -> str | None:
@@ -33,6 +37,13 @@ def _distinct_name(name: str) -> str | None:
 def _exists(path: str) -> bool:
     try:
         return Path(path).exists()
+    except OSError:
+        return False
+
+
+def _is_file(path: str) -> bool:
+    try:
+        return Path(path).is_file()
     except OSError:
         return False
 
@@ -48,9 +59,23 @@ class RootMove:
     def pair(self) -> tuple[str, str]:
         return self.old_root, to_posix(self.new_root)
 
+    def new_path(self, old_path: str) -> str:
+        return join_segments([to_posix(self.new_root), *split_segments(old_path)[len(split_segments(self.old_root)) :]])
+
     def is_gone(self) -> bool:
         """옛 위치가 비었는지. 폴더가 남아 있어도 적혀 있던 파일이 하나도 없으면 옮겨 간 것이다."""
-        return not _exists(self.old_root) or (bool(self.paths) and not any(_exists(p) for p in self.paths))
+        if not _exists(self.old_root):
+            return True
+        files = [p for p in self.paths if _is_file(self.new_path(p))] or self.paths
+        return bool(files) and not any(_exists(p) for p in files)
+
+    def left_behind(self, old_paths: Iterable[str]) -> list[str]:
+        """옛 폴더에 일부러 남겨 둔 경로. 옛 자리에는 아직 있고 새 자리에는 없다."""
+        return [
+            p
+            for p in dict.fromkeys(old_paths)
+            if is_under(p, self.old_root) and _exists(p) and not _exists(self.new_path(p))
+        ]
 
 
 class _ExistsCache:
@@ -80,6 +105,7 @@ def infer_root_moves(
     - 부모 폴더만 존재하면 약한 증거(옛 루트와 기준 폴더의 이름이 같을 때만)
     폴더 이름이 같으면 한 표로도 채택하고, 다르면 min_votes 이상일 때만 채택한다.
     '이름이 같다'는 tools/mods 같은 흔한 이름이 아닐 때만 인정한다.
+    한 자리에서 나온 여러 후보(find_absolute_paths 참고)는 한 표로 센다.
     require_name_match=True면 이름이 같은 경우만 채택한다(다른 모드팩 경로가 섞일 수 있는 외부 설정 파일용).
     """
     anchors = [a for a in anchors if a is not None and len(split_segments(to_posix(a))) >= 2]
@@ -90,13 +116,19 @@ def infer_root_moves(
     votes: dict[tuple[str, int], list[str]] = defaultdict(list)
     display: dict[str, str] = {}
 
-    unique_paths: dict[str, str] = {}
+    unique_paths: dict[str, tuple[str, int]] = {}
+    place = 0
+    previous = ""
     for p in old_paths:
+        if not previous or not continues_path(p, previous):
+            place += 1
+        previous = p
         segs = split_segments(p)
         if len(segs) >= 2:
-            unique_paths.setdefault(join_segments(segs).lower(), join_segments(segs))
+            unique_paths.setdefault(join_segments(segs).lower(), (join_segments(segs), place))
 
-    for path in unique_paths.values():
+    places: dict[tuple[str, int], set[int]] = defaultdict(set)
+    for path, place in unique_paths.values():
         segs = split_segments(path)
         for ai, anchor in enumerate(anchors):
             anchor_posix = to_posix(anchor)
@@ -114,11 +146,12 @@ def infer_root_moves(
                     key = join_segments(prefix).lower()
                     display.setdefault(key, join_segments(prefix))
                     votes[(key, ai)].append(path)
+                    places[(key, ai)].add(place)
                     break
 
     best: dict[str, tuple[int, int]] = {}
-    for (key, ai), voters in votes.items():
-        n = len(voters)
+    for (key, ai), voted in places.items():
+        n = len(voted)
         if key not in best or n > best[key][1]:
             best[key] = (ai, n)
 
@@ -145,11 +178,54 @@ def looks_like_pack_dir(path: Path) -> bool:
         return False
 
 
+def _is_mo2_dir(path: Path) -> bool:
+    """MO2 모드팩이 확실한 폴더인지. zEdit처럼 profiles 폴더만 있는 툴과 구분한다."""
+    try:
+        return (
+            any((path / name).is_file() for name in ("ModOrganizer.exe", "ModOrganizer.ini"))
+            or ((path / "mods").is_dir() and (path / "profiles").is_dir())
+            or any((path / name / "ModOrganizer.exe").is_file() for name in _MO2_SUBDIRS)
+        )
+    except OSError:
+        return False
+
+
+def packs_on_disk(old_paths: Iterable[str], anchors: list[Path]) -> list[RootMove]:
+    """옛 경로의 파일이 실제로 들어 있는 다른 폴더의 모드팩. 기준 폴더마다 하나씩, 그리로 옮겨 온 경우의 이동으로 낸다.
+
+    새 모드팩(anchors의 첫 폴더) 안의 폴더와 그것을 감싸는 폴더는 다른 모드팩이 아니다.
+    """
+    here = to_posix(anchors[0])
+    is_pack: dict[str, bool] = {}
+    inside: dict[str, list[str]] = defaultdict(list)
+    for path in dict.fromkeys(old_paths):
+        if is_under(path, here) or not _exists(path):
+            continue
+        segs = split_segments(path)
+        for k in range(len(segs), 1, -1):
+            root = join_segments(segs[:k])
+            if root not in is_pack:
+                is_pack[root] = not is_under(here, root) and _is_mo2_dir(Path(root))
+            if is_pack[root]:
+                inside[root].append(path)
+                break
+    return [RootMove(root, a, votes=0, paths=tuple(paths)) for root, paths in inside.items() for a in anchors]
+
+
 _BINARY_RE = re.compile(r"^\d+\\binary=(.+?)\r?$", re.MULTILINE)
 
 
 def _binaries(ini_text: str) -> set[str]:
     return {value.lower() for value in _BINARY_RE.findall(ini_text)}
+
+
+def _pack_binaries(pack: str) -> set[str] | None:
+    """모드팩 폴더에 있는 INI의 실행 항목들. INI를 읽을 수 없으면 None."""
+    try:
+        text = (Path(pack) / "ModOrganizer.ini").read_bytes().decode("utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+    return _binaries(text)
 
 
 def _same_move(a: tuple[str, str], b: tuple[str, str]) -> bool:
@@ -173,26 +249,43 @@ class Origin:
     instance_root: Path
     tool_root: Path | None = None
     ini_text: str = ""  # 고치기 전 INI
+    game_move: tuple[str, str] | None = None  # gamePath의 이동. 다른 모드팩의 게임 폴더일 수도 있어 약한 근거다
     moves: list[tuple[str, str]] = field(default_factory=list)  # 이 모드팩의 이동이라는 근거가 있는 것
-    settled: bool = False  # 옛 위치를 이미 알거나 이미 판정했으므로 더 추측하지 않는다
+    known: bool = False  # 옛 위치를 확실히 안다
+    settled: bool = False  # 이미 판정했으므로 더 추측하지 않는다
     other_packs: set[str] = field(default_factory=set)
+    unsure: set[str] = field(default_factory=set)  # 옮기지 않았지만 원래 폴더일 수도 있어 사용자에게 물을 것
 
-    def judge(self, found: list[RootMove], nearby: list[RootMove], texts: Iterable[str]) -> None:
-        """추론한 옛 루트에서 다른 모드팩을 골라 other_packs에 넣는다.
+    def judge(
+        self, found: list[RootMove], nearby: list[RootMove], on_disk: list[RootMove], texts: Iterable[str]
+    ) -> list[RootMove]:
+        """추론한 옛 루트에서 다른 모드팩을 골라 other_packs에 넣고, 나머지를 돌려준다.
 
-        found는 채택할 만큼 표를 얻은 루트, nearby는 표가 모자란 것까지 모두 담은 후보다.
-        원본으로 보는 것은 이미 아는 이동(base_directory, 없으면 gamePath)과 맞는 루트다. 그런 이동을 모르면
-        이 INI의 실행 항목을 모두 가진 INI가 있는 모드팩, 그것도 없으면 디스크에 하나뿐인 후보를 원본으로 본다.
-        다음은 원본이 따로 있거나 이미 고친 뒤라는 뜻이라, 후보가 하나뿐이어도 추측하지 않는다.
-        - 사라진 옛 루트가 함께 나왔다(옮긴 모드팩이다)
-        - 고치기 전 글(texts)에 이미 새 위치가 적혀 있다
+        found는 채택할 만큼 표를 얻은 루트, nearby는 표가 모자란 것까지 모두 담은 후보, on_disk는 packs_on_disk다.
+        원본은 다음 순서로 알아본다.
+        1. 이미 아는 이동(사용자가 고른 폴더, base_directory)과 맞는 루트
+        2. 이 INI의 실행 항목을 모두 가진 INI가 있는 모드팩
+        3. gamePath의 이동과 맞는 모드팩. 단, 이와 맞지 않는 사라진 옛 루트가 있거나, 후보가 더 있는데 이 모드팩의
+           INI가 그 후보들의 항목을 하나도 모르면 남의 게임 폴더일 수 있으므로 근거로 쓰지 않는다.
+        4. 디스크에 하나뿐인 후보. 단, 사라진 옛 루트가 있거나(옮긴 모드팩이다) 고치기 전 글(texts)에 이미 새 위치가
+           적혀 있으면(이미 고쳤다) 추측하지 않는다.
         """
         packs = [m for m in nearby if m.old_root not in self.other_packs and looks_like_pack_dir(Path(m.old_root))]
-        gone = any(m.new_root != self.tool_root and m.is_gone() for m in nearby)
+        gone = [m for m in nearby if m.new_root != self.tool_root and m.is_gone()]
         found = [m for m in found if m.old_root not in self.other_packs]
+        if self.game_move:
+            # 표가 모자라도 gamePath가 같은 이동을 가리키고 옛 폴더가 사라졌으면 근거가 충분하다.
+            found += [m for m in self._matching(gone, [self.game_move]) if m not in found]
         own = self._matching(found, self.moves)
-        if not own and not self.settled:
+        undecided = not self.settled
+        if not own and undecided:
             likely = [m for m in packs if self._is_copied_from(m.old_root)]
+            if not likely and self.game_move:
+                same_game = self._matching(nearby, [self.game_move])
+                hosts = [m for m in packs if m in same_game]
+                rivals = [m.old_root for m in packs if m not in same_game]
+                if all(m in same_game for m in gone) and all(self._may_know(m.old_root, rivals) for m in hosts):
+                    likely = hosts
             if not likely and not gone:
                 new_roots = {to_posix(m.new_root) for m in packs}
                 if not any(mentions_path(text, root) for text in texts for root in new_roots):
@@ -201,19 +294,45 @@ class Origin:
                 guess = self._matching(found, [likely[0].pair])
                 own = guess if all(m in guess for m in likely) else []
         self.moves += [m.pair for m in own if m.pair not in self.moves]
-        self.settled = self.settled or gone or bool(packs)
+        self.settled = self.settled or bool(gone or packs)
 
         mine = self._matching(packs, self.moves)
-        self.other_packs.update(m.old_root for m in packs if m not in mine)
+        others = {m.old_root for m in packs if m not in mine}
+        self.known = self.known or bool(mine)
+
+        # 새 모드팩에 없는 파일만 가리켜서 표를 얻지 못한 모드팩도 남의 것이면 지킨다.
+        judged = {m.old_root for m in nearby} | {m.old_root for m in self._matching(on_disk, self.moves)}
+        unvoted = [m for m in on_disk if not any(is_under(old, m.old_root) for old in (*judged, *(o for o, _ in self.moves)))]
+        if not self.known:
+            self.unsure |= others | {m.old_root for m in unvoted if any(_exists(m.new_path(p)) for p in m.paths)}
+        self.other_packs |= others | {m.old_root for m in unvoted}
+        in_use = any(mentions_path(text, m.new_root) for text in texts for m in gone)
+        if undecided and not self.known and not in_use and not any(m in found for m in gone):
+            # 옛 위치로 보이는 사라진 폴더가 있지만 근거가 경로 하나뿐이다. 이미 새 위치를 쓰는 INI의 묵은 항목이면 묻지 않는다.
+            self.unsure |= {m.old_root for m in gone}
+        # 폴더째 사라진 옛 루트는 지킬 것이 없다. 다른 모드팩 폴더 안에 있었더라도 이 모드팩의 옛 위치다.
+        return [m for m in found if m.old_root not in self.other_packs and not (self.is_other(m.old_root) and _exists(m.old_root))]
 
     def _is_copied_from(self, pack: str) -> bool:
         """이 INI의 실행 항목이 그 모드팩의 INI에도 모두 있는지. 복사만 하고 고치지 않은 INI라면 그렇다."""
         mine = _binaries(self.ini_text)
-        try:
-            text = (Path(pack) / "ModOrganizer.ini").read_bytes().decode("utf-8", errors="surrogateescape")
-        except OSError:
-            return False
-        return bool(mine) and mine <= _binaries(text)
+        theirs = _pack_binaries(pack)
+        return bool(mine) and theirs is not None and mine <= theirs
+
+    def _may_know(self, pack: str, rivals: list[str]) -> bool:
+        """그 모드팩의 INI에 이 INI가 가리키는 rivals의 항목이 있는지. 후보가 더 없거나 INI가 없으면 따질 것이 없다."""
+        theirs = _pack_binaries(pack)
+        if not rivals or theirs is None:
+            return True
+        return any(
+            mentions_path(b, rival) and not (is_under(pack, rival) and mentions_path(b, pack))  # 바깥 폴더가 rival이면 자기 항목은 뺀다
+            for b in theirs & _binaries(self.ini_text)
+            for rival in rivals
+        )
+
+    def fits(self, move: RootMove) -> bool:
+        """이미 아는 이동의 바깥이나 안쪽인지."""
+        return bool(self._matching([move], self.moves))
 
     @staticmethod
     def _matching(candidates: list[RootMove], known: list[tuple[str, str]]) -> list[RootMove]:

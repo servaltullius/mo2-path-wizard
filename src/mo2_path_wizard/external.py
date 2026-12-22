@@ -9,11 +9,10 @@ from __future__ import annotations
 import codecs
 import os
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 from . import qtini
-from .fileio import write_file
+from .fileio import write_backup, write_file
 from .paths import Rule, apply_replacements, new_paths, split_lines_keepends
 
 # 실행 파일 이름(소문자) -> (툴 이름, 실행 파일 폴더 기준 설정 파일 패턴들, 민감 정보 포함 여부)
@@ -135,7 +134,7 @@ def read_text(target: ExternalTarget) -> str:
 
 
 def check_change(target: ExternalTarget, rules: list[Rule]) -> str | None:
-    """이 파일을 안전하게 고칠 수 없으면 이유를 돌려준다."""
+    """이 파일을 안전하게 고칠 수 없으면 이유를 돌려준다(쓰기 권한은 is_writable로 따로 본다)."""
     try:
         raw = target.path.read_bytes()
         text, _, _, valid_utf = _decode(raw)
@@ -150,9 +149,11 @@ def check_change(target: ExternalTarget, rules: list[Rule]) -> str | None:
         ):
             # ANSI(cp949 등) 파일에 UTF-8 한글 경로를 쓰면 툴이 깨진 경로로 읽는다.
             return "ANSI 인코딩 파일이라 한글 등이 들어간 새 경로를 안전하게 쓸 수 없습니다"
-    if not os.access(target.path, os.W_OK) or not os.access(target.path.parent, os.W_OK):
-        return "쓰기 권한이 없습니다"
     return None
+
+
+def is_writable(path: Path) -> bool:
+    return os.access(path, os.W_OK) and os.access(path.parent, os.W_OK)
 
 
 def _replace_line(line: str, rules: list[Rule], *, qt_ini: bool) -> str:
@@ -190,13 +191,7 @@ def plan_change(target: ExternalTarget, rules: list[Rule]) -> ExternalChange | N
 
 def write_change(change: ExternalChange, *, backup: bool) -> Path | None:
     """변경을 쓰고 백업 경로를 돌려준다."""
-    bak: Path | None = None
-    if backup:
-        bak = change.path.with_name(change.path.name + ".bak")
-        if bak.exists():
-            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            bak = change.path.with_name(change.path.name + f".bak.{ts}")
-        write_file(bak, change.path.read_bytes())
+    bak = write_backup(change.path, change.path.read_bytes()) if backup else None
     write_file(change.path, change.new_bytes)
     return bak
 

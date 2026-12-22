@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from mo2_path_wizard import __version__
 from mo2_path_wizard.discovery import discover_from_root
 from mo2_path_wizard.external import describe_changes
 from mo2_path_wizard.mo2proc import Mo2Status, check_mo2_status
@@ -34,6 +36,12 @@ class _PreviewContext:
 
 class _Mo2RunningError(RuntimeError):
     """같은 모드팩의 MO2가 실행 중이라 적용을 멈췄다."""
+
+
+_PREVIEW_HEADING = "[적용 예정 요약]"
+_RESULT_HEADING = "[실행 결과]"
+_ORIGINAL_LABEL = "원래 폴더"
+_NO_ORIGINAL = "없음(다른 모드팩입니다)"
 
 
 def _display_path(path: Path | None) -> str:
@@ -140,7 +148,7 @@ def _format_run_output(
 
     summary = report.summary.rstrip("\n")
     if summary:
-        parts.append("[적용 예정 요약]" if dry_run else "[실행 결과]")
+        parts.append(_PREVIEW_HEADING if dry_run else _RESULT_HEADING)
         parts.append(summary)
 
     if report.external:
@@ -155,6 +163,14 @@ def _format_run_output(
             "[실행 파일이 없는 항목]\n"
             "적용 후에도 실행 파일을 찾을 수 없습니다. MO2에서 경로를 확인하거나 항목을 정리해 주세요.\n"
             + "\n".join(f"[warn] {e.index}. {e.title}: {_display_ini_value(e.binary)}" for e in report.missing_binaries)
+        )
+
+    if report.original_candidates:
+        parts.append(
+            "[확인 필요] 이 모드팩이 원래 있던 폴더인가요?\n"
+            "아래 폴더를 가리키는 경로는 다른 모드팩일 수 있어 그대로 두었습니다.\n"
+            f"이 중에 복사하거나 옮기기 전의 폴더가 있으면 왼쪽 '{_ORIGINAL_LABEL}'에서 고르세요. 없으면 그대로 두면 됩니다.\n"
+            + "\n".join(f"[warn] {_display_ini_value(folder)}" for folder in report.original_candidates)
         )
 
     if report.diff:
@@ -175,7 +191,7 @@ def _format_run_output(
 class _App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("MO2 Path Wizard")
+        self.title(f"MO2 Path Wizard {__version__}")
         self.geometry("1040x720")
         self.minsize(980, 660)
 
@@ -184,6 +200,8 @@ class _App(tk.Tk):
         self.instance_root = tk.StringVar()
         self.game_path = tk.StringVar()
         self.tool_root = tk.StringVar()
+        self.original_root = tk.StringVar(value=_NO_ORIGINAL)
+        # 자동 감지로 채운 값. 다른 모드팩을 고르면 지워야 이전 모드팩에 적용하지 않는다.
 
         self.apply_arg_presets = tk.BooleanVar(value=False)
         self.external_configs = tk.BooleanVar(value=True)
@@ -204,6 +222,7 @@ class _App(tk.Tk):
 
         self._configure_style()
         self._build()
+        self.pack_root.trace_add("write", lambda *_: self._on_pack_changed())
 
     def _pick_font_family(self, *candidates: str) -> str:
         families = {f.lower() for f in tkfont.families(self)}
@@ -341,6 +360,23 @@ class _App(tk.Tk):
             modpack_footer, text="경로만 자동 감지", style="Secondary.TButton", command=self._auto_detect
         )
         self.btn_auto_detect.grid(row=0, column=1, sticky="e", padx=(12, 0))
+
+        # 원본인지 다른 모드팩인지 자동으로 구분하지 못했을 때만 보인다.
+        self.original_row = ttk.Frame(modpack, style="Card.TFrame")
+        self.original_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        self.original_row.columnconfigure(1, weight=1)
+        ttk.Label(self.original_row, text=_ORIGINAL_LABEL, style="Card.TLabel", width=15).grid(
+            row=0, column=0, sticky="w", padx=(0, 8)
+        )
+        self.original_choice = ttk.Combobox(self.original_row, textvariable=self.original_root, state="readonly")
+        self.original_choice.grid(row=0, column=1, sticky="ew")
+        self.original_choice.bind("<<ComboboxSelected>>", lambda _event: self._preview())
+        ttk.Label(
+            self.original_row,
+            text="복사하거나 옮기기 전의 폴더가 있으면 고르세요. 그 폴더의 경로도 새 위치로 고칩니다.",
+            style="Hint.TLabel",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.original_row.grid_remove()
 
         options = ttk.Labelframe(controls, text="실행 옵션", style="Card.TLabelframe")
         options.grid(row=1, column=0, sticky="ew", pady=(12, 0))
@@ -559,6 +595,7 @@ class _App(tk.Tk):
                 w.configure(state=state)
             except Exception:
                 pass
+        self.original_choice.configure(state="disabled" if busy else "readonly")
 
         if busy:
             try:
@@ -595,16 +632,46 @@ class _App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_pack_changed(self) -> None:
+        """모드팩 폴더가 바뀌면 이전 모드팩의 값을 지운다. 직접 고른 INI가 남으면 엉뚱한 모드팩을 고치게 된다."""
+        for var in (self.ini_path, self.instance_root, self.game_path, self.tool_root):
+            var.set("")
+        self.original_root.set(_NO_ORIGINAL)
+        self.original_row.grid_remove()
+
+    def _is_current_pack(self, discovered) -> bool:
+        """작업을 시작한 뒤에 다른 모드팩 폴더로 바꾸지 않았는지."""
+        text = self.pack_root.get().strip()
+        if discovered is None:
+            return not text
+        return bool(text) and Path(os.path.abspath(Path(text).expanduser())) == discovered.root
+
+    def _fill_detected(self, paths, *, overwrite: bool) -> None:
+        for name, var in (
+            ("ini_path", self.ini_path),
+            ("instance_root", self.instance_root),
+            ("game_path", self.game_path),
+            ("tool_root", self.tool_root),
+        ):
+            value = getattr(paths, name)
+            if value is not None and (overwrite or not var.get().strip()):
+                var.set(str(value))
+
+    def _show_original_choices(self, candidates: tuple[str, ...]) -> None:
+        if self.original_root.get() != _NO_ORIGINAL:
+            return  # 이미 골랐다. 고른 것을 되돌릴 수 있게 목록을 그대로 둔다.
+        if candidates:
+            self.original_choice.configure(values=[_NO_ORIGINAL, *candidates])
+            self.original_row.grid()
+        else:
+            self.original_row.grid_remove()
+
     def _on_detect_done(self, discovered) -> None:
         self._set_busy(False)
-        if discovered.ini_path:
-            self.ini_path.set(str(discovered.ini_path))
-        if discovered.instance_root:
-            self.instance_root.set(str(discovered.instance_root))
-        if discovered.game_path:
-            self.game_path.set(str(discovered.game_path))
-        if discovered.tool_root:
-            self.tool_root.set(str(discovered.tool_root))
+        if not self._is_current_pack(discovered):
+            self.status.set("모드팩 폴더가 바뀌었습니다. 다시 감지해 주세요.")
+            return
+        self._fill_detected(discovered, overwrite=True)
 
         if discovered.warnings:
             self._set_output("\n".join(f"[warn] {w}" for w in discovered.warnings) + "\n")
@@ -662,7 +729,13 @@ class _App(tk.Tk):
             else:
                 self.output.insert("end", line)
         self.output.configure(state="disabled")
-        self.output.see("1.0" if not text else "end")
+        # 무엇이 바뀌는지부터 보이게 요약을 맨 위에 둔다. 요약이 없으면 처음부터 보여 준다.
+        self.output.yview("1.0")
+        for heading in (_PREVIEW_HEADING, _RESULT_HEADING):
+            found = self.output.search(heading, "1.0", "end")
+            if found:
+                self.output.yview(found)
+                break
 
     def _copy_output(self) -> None:
         try:
@@ -689,6 +762,7 @@ class _App(tk.Tk):
             "instance_root": opt_path(self.instance_root),
             "game_path": opt_path(self.game_path),
             "tool_root": opt_path(self.tool_root),
+            "original_root": None if self.original_root.get() == _NO_ORIGINAL else opt_path(self.original_root),
             "args_json": opt_path(self.args_json),
             "edition": self.edition.get().strip() or "auto",
             "language": self.lang.get().strip() or "korean",
@@ -752,6 +826,7 @@ class _App(tk.Tk):
             skip_auto_add_titles.append("Nemesis")
 
         options = PatchOptions(
+            original_root=inputs["original_root"],
             apply_arg_presets=inputs["apply_arg_presets"],
             overwrite_existing_args=inputs["overwrite_existing_args"],
             auto_add_missing=inputs["auto_add_missing"],
@@ -816,14 +891,9 @@ class _App(tk.Tk):
         self._set_busy(False)
 
         # 자동 감지로 채운 경로를 입력 칸에 반영(메인 스레드)
-        for var, value in (
-            (self.ini_path, context.ini_path),
-            (self.instance_root, context.instance_root),
-            (self.game_path, context.game_path),
-            (self.tool_root, context.tool_root),
-        ):
-            if value is not None and not var.get().strip():
-                var.set(str(value))
+        if self._is_current_pack(discovered):
+            self._fill_detected(context, overwrite=False)
+            self._show_original_choices(report.original_candidates)
 
         warnings = tuple(getattr(discovered, "warnings", ()) or ())
         self._set_output(
@@ -839,7 +909,8 @@ class _App(tk.Tk):
             self.status.set("오류")
             messagebox.showerror("오류", report.summary)
             return
-        self.status.set("미리보기 완료" if dry_run else "적용 완료")
+        done = "미리보기 완료" if dry_run else "적용 완료"
+        self.status.set(f"{done} - '{_ORIGINAL_LABEL}' 확인 필요" if report.original_candidates else done)
 
     def _on_run_error(self, exc: Exception) -> None:
         if isinstance(exc, _Mo2RunningError):

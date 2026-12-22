@@ -1,10 +1,13 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from mo2_path_wizard.external import ExternalChange
 from mo2_path_wizard.gui import _App, _PreviewContext, _format_run_output
 from mo2_path_wizard.mo2proc import Mo2Status
 from mo2_path_wizard.patcher import CustomExecutableEntry, PatchReport
+
+from test_other_packs import _add_synthesis, _base, _make_pack, _under, _write_ini
 
 
 class TestGuiPreviewOutput(unittest.TestCase):
@@ -146,6 +149,88 @@ class TestGuiPreviewOutput(unittest.TestCase):
             self.assertAlmostEqual(1.0, last, places=2)
         finally:
             app.destroy()
+
+    def _preview(self, app: _App) -> _PreviewContext:
+        discovered, context, report = app._patch_job(app._snapshot_inputs(dry_run=True))
+        app._on_run_done(dry_run=True, discovered=discovered, context=context, report=report)
+        return context
+
+    def test_choosing_another_pack_does_not_keep_the_previous_target(self) -> None:
+        with TemporaryDirectory() as td:
+            packs = [_make_pack(Path(td) / name) for name in ("One", "Two")]
+            for pack in packs:
+                _write_ini(pack, _under(Path(td) / "Old"), game=Path(td) / "Old" / "Stock Game")
+            app = _App()
+            try:
+                app.withdraw()
+                for pack in packs:
+                    app.pack_root.set(str(pack))
+                    self.assertEqual(pack / "ModOrganizer.ini", self._preview(app).ini_path)
+                # 직접 고른 INI도 이전 모드팩의 것이다.
+                app.ini_path.set(str(packs[1] / "ModOrganizer.ini"))
+                app.game_path.set("E:/My Game")
+                app.pack_root.set(str(packs[0]))
+                self.assertEqual(("", ""), (app.ini_path.get(), app.game_path.get()))
+                self.assertEqual(packs[0] / "ModOrganizer.ini", self._preview(app).ini_path)
+            finally:
+                app.destroy()
+
+    def test_preview_opens_at_the_summary(self) -> None:
+        with TemporaryDirectory() as td:
+            pack = _make_pack(Path(td) / "New")
+            _write_ini(pack, _under(Path(td) / "Old"), game=Path(td) / "Old" / "Stock Game")
+            app = _App()
+            try:
+                app.pack_root.set(str(pack))
+                app.update()
+                self._preview(app)
+                app.update()
+                self.assertIsNotNone(app.output.bbox(app.output.search("[적용 예정 요약]", "1.0", "end")))
+            finally:
+                app.destroy()
+
+    def test_result_of_the_previous_pack_is_not_filled_in(self) -> None:
+        with TemporaryDirectory() as td:
+            one, two = (_make_pack(Path(td) / name) for name in ("One", "Two"))
+            _write_ini(one, _under(Path(td) / "Old"), game=Path(td) / "Old" / "Stock Game")
+            app = _App()
+            try:
+                app.withdraw()
+                app.pack_root.set(str(one))
+                discovered, context, report = app._patch_job(app._snapshot_inputs(dry_run=True))
+                app.pack_root.set(str(two))  # 작업이 끝나기 전에 바꿨다
+                app._on_run_done(dry_run=True, discovered=discovered, context=context, report=report)
+                self.assertEqual("", app.ini_path.get())
+            finally:
+                app.destroy()
+
+    def test_original_choice_appears_only_when_needed(self) -> None:
+        with TemporaryDirectory() as td:
+            base = _base(td)
+            original, copy, other = _make_pack(base / "a" / "Pack"), _make_pack(base / "b" / "Pack"), _make_pack(base / "Other")
+            _add_synthesis(copy, original)
+            _write_ini(copy, _under(copy), game=copy / "Stock Game")
+            _write_ini(other, _under(other), game=other / "Stock Game")
+            app = _App()
+            try:
+                app.withdraw()
+                app.pack_root.set(str(copy))
+                self.assertFalse(app.original_row.winfo_manager())
+                self._preview(app)
+                self.assertTrue(app.original_row.winfo_manager())
+                self.assertIn(original.as_posix(), app.original_choice.cget("values"))
+                self.assertIn("원래 폴더", app.output.get("1.0", "end"))
+
+                app.original_root.set(original.as_posix())
+                self._preview(app)
+                self.assertIn("외부 툴 설정", app.output.get("1.0", "end"))
+                self.assertTrue(app.original_row.winfo_manager())  # 잘못 골랐으면 되돌릴 수 있다
+
+                app.pack_root.set(str(other))
+                self.assertFalse(app.original_row.winfo_manager())
+                self.assertIsNone(app._snapshot_inputs(dry_run=True)["original_root"])
+            finally:
+                app.destroy()
 
 
 if __name__ == "__main__":

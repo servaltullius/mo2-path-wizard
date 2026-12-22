@@ -36,6 +36,7 @@ def _pack(base: Path) -> tuple[Path, Path]:
     exe.parent.mkdir(parents=True)
     exe.write_bytes(b"")
     (pack / "mods").mkdir()
+    (pack / "ModOrganizer.exe").write_bytes(b"")  # 포터블로 알아봐야 이 PC에 켜진 다른 MO2와 섞이지 않는다
     ini = pack / "ModOrganizer.ini"
     ini.write_bytes(
         b"[customExecutables]\r\nsize=1\r\n1\\binary=D:/Old/tools/BethINI/Bethini.exe\r\n1\\title=BethINI\r\n"
@@ -132,6 +133,63 @@ class TestRetryAfterFailure(unittest.TestCase):
             self.assertTrue(report.ok, report.summary)
             for path in (ini, locked, other):
                 self.assertNotIn(b"D:", path.read_bytes())
+
+
+    def test_tool_config_is_restored_when_the_ini_cannot_be_written(self) -> None:
+        from unittest import mock
+
+        from mo2_path_wizard import patcher
+
+        for name, failed_file in (("_write_text_preserve", "ModOrganizer.ini"), ("write_backup", "ModOrganizer.ini.bak")):
+            with self.subTest(failed_file=failed_file), TemporaryDirectory() as td:
+                pack, ini = _pack(Path(td))
+                config = pack / "tools" / "BethINI" / "Bethini.ini"
+                config.write_bytes(b"sGamePath=D:\\Old\\Stock Game\\\r\n")
+                before = config.read_bytes(), ini.read_bytes()
+                with mock.patch.object(patcher, name, side_effect=PermissionError(13, "in use")):
+                    report = patcher.patch_modorganizer_ini(
+                        ini_path=ini, instance_root=None, game_path=None, tool_root=None, options=patcher.PatchOptions()
+                    )
+                self.assertEqual((False, False, ()), (report.ok, report.changed, report.external))
+                self.assertEqual(before, (config.read_bytes(), ini.read_bytes()))
+
+
+class TestBackup(unittest.TestCase):
+    def test_two_programs_backing_up_at_once_keep_both_backups(self) -> None:
+        import threading
+        from unittest import mock
+
+        from mo2_path_wizard import fileio
+
+        both_ready = threading.Barrier(2)
+
+        def write(path: Path, data: bytes, real=fileio.write_file) -> None:
+            both_ready.wait(5)  # 둘 다 백업 이름을 정한 뒤에 쓴다
+            real(path, data)
+
+        with TemporaryDirectory() as td, mock.patch.object(fileio, "write_file", write):
+            path = Path(td) / "ModOrganizer.ini"
+            backups: dict[bytes, Path] = {}
+            threads = [
+                threading.Thread(target=lambda data=data: backups.update({data: fileio.write_backup(path, data)}))
+                for data in (b"first", b"second")
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual({b"first", b"second"}, {b.read_bytes() for b in backups.values()})
+            self.assertEqual(2, len(set(backups.values())))
+
+    def test_existing_backups_are_never_overwritten(self) -> None:
+        from mo2_path_wizard.fileio import write_backup
+
+        with TemporaryDirectory() as td:
+            path = Path(td) / "ModOrganizer.ini"
+            contents = [str(i).encode() for i in range(6)]  # 같은 초에 여러 번 적용
+            backups = [write_backup(path, data) for data in contents]
+            self.assertEqual(path.with_name("ModOrganizer.ini.bak"), backups[0])
+            self.assertEqual(contents, [b.read_bytes() for b in backups])
 
 
 class TestWriteFile(unittest.TestCase):

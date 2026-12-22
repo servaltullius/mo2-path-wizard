@@ -189,8 +189,9 @@ def apply_replacements(value: str, replacements: list[Rule]) -> str:
     return "".join(out)
 
 
-# 텍스트(INI 값, JSON, XML 등) 안의 Windows 절대 경로 후보: 드라이브 문자 또는 UNC로 시작
-_ABS_PATH_RE = re.compile(r'(?<![A-Za-z0-9])(?:[A-Za-z]:|\\\\\\\\|\\\\|//)(?:\\\\|\\|/)?[^"<>|\r\n*?]*')
+# 텍스트(INI 값, JSON, XML 등) 안의 Windows 절대 경로 후보: 드라이브 문자 또는 UNC로 시작.
+# `https://`의 `//`나 `// 주석`은 UNC가 아니다.
+_ABS_PATH_RE = re.compile(r'(?<![A-Za-z0-9])(?:[A-Za-z]:|\\\\\\\\|\\\\|(?<![:/])//(?=[^\s/]))(?:\\\\|\\|/)?[^"<>|\r\n*?]*')
 
 
 _LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$")
@@ -201,14 +202,45 @@ def split_lines_keepends(text: str) -> list[str]:
     return _LINE_RE.findall(text)
 
 
+# 한 값 안에서 이어지는 다음 절대 경로. `\`를 두 번씩 적은(escaped) 글에서는 폴더 구분자도 `\\`라, 네 개일 때만 UNC다.
+_NEXT_PATH_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]:|\\\\|//)")
+_NEXT_ESCAPED_PATH_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]:|\\\\\\\\|//)")
+_ESCAPED_PATH_RE = re.compile(r"[A-Za-z]:\\\\|\\\\\\\\")
+# 경로가 끝났을 수 있는 자리. 폴더 이름에도 들어가는 글자라 뒤가 경로로 이어지는지 함께 본다.
+_MAYBE_END_RE = re.compile(r"[ \t]+-{1,2}[A-Za-z]|[,;]")
+
+
+def may_be_cut(path: str) -> bool:
+    """path 안에 경로가 끝났을 수 있는 자리가 있는지(이름에 구분자가 든 폴더일 수도, 두 값이 붙은 것일 수도 있다)."""
+    return _MAYBE_END_RE.search(path) is not None
+
+
 def find_absolute_paths(text: str) -> list[str]:
-    """텍스트 안의 절대 경로 후보를 posix 표기로 뽑는다(끝의 인자/구분자는 대략 잘라낸다)."""
+    """텍스트 안의 절대 경로 후보를 posix 표기로 뽑는다(끝의 인자/구분자는 대략 잘라낸다).
+
+    `D:/Pack, v2/mods`처럼 `,` `;` ` -v2` 뒤에도 경로가 이어지면 폴더 이름의 일부일 수 있다. 이때는 끊은 것과
+    이어 붙인 것을 차례로 모두 낸다(continues_path로 같은 자리에서 나온 후보인지 알 수 있다).
+    """
     found: list[str] = []
     for m in _ABS_PATH_RE.finditer(text):
-        raw = m.group(0)
-        # 다음 인자(` -x`, ` --x`)나 구분자(`,`, `;`) 앞에서 자른다
-        raw = re.split(r'[ \t]+-{1,2}[A-Za-z]|[,;]|\\"', raw, maxsplit=1)[0]
-        norm = normalize_slashes(raw.replace("\\\\", "\\")).rstrip(" /")
-        if len(split_segments(norm)) >= 2:
-            found.append(norm)
+        raw = m.group(0).split('\\"', 1)[0]
+        next_path = _NEXT_ESCAPED_PATH_RE if _ESCAPED_PATH_RE.match(raw) else _NEXT_PATH_RE
+        start = 0
+        for cut in [*_MAYBE_END_RE.finditer(raw), None]:
+            end = cut.start() if cut else len(raw)
+            piece = raw[start:end]
+            if start and next_path.search(piece):
+                break  # 뒤쪽은 다른 경로다
+            if not start or "/" in piece or "\\" in piece:
+                norm = normalize_slashes(raw[:end].replace("\\\\", "\\")).rstrip(" /")
+                if len(split_segments(norm)) >= 2:
+                    found.append(norm)
+                start = end
+            if cut and _ARG_AFTER_SPACE_RE.match(raw, end):
+                break  # 다음 인자다
     return found
+
+
+def continues_path(path: str, previous: str) -> bool:
+    """path가 previous의 끝에 구분자와 나머지 이름을 이어 붙인 후보인지."""
+    return path.startswith(previous) and path[len(previous) : len(previous) + 1] in (" ", "\t", ",", ";")

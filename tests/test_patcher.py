@@ -1133,29 +1133,36 @@ class TestReviewRegressions(unittest.TestCase):
         self.assertEqual("D:/TAKEALOOK --Backup/x", _apply_replacements("D:/TAKEALOOK --Backup/x", rules))
         self.assertEqual("-o:G:/TAKEALOOK -sse -l:korean", _apply_replacements("-o:D:/TAKEALOOK -sse -l:korean", rules))
 
-    def test_unwritable_tool_config_is_skipped_with_warning(self) -> None:
+    def test_read_only_tool_config_stops_the_whole_change(self) -> None:
+        # INI만 고치면 옛 위치를 알 수 없게 되어, 읽기 전용을 풀고 다시 적용해도 그 설정을 고치지 못한다.
         import os
         import stat
 
-        if os.name == "nt" or os.geteuid() == 0:
-            self.skipTest("권한 테스트는 일반 사용자 POSIX에서만")
+        if os.name != "nt" and os.geteuid() == 0:
+            self.skipTest("root는 읽기 전용 파일도 쓸 수 있다")
         with TemporaryDirectory() as td:
-            pack = Path(td) / "TAKEALOOK"
+            pack = Path(td) / "After"
             (pack / "mods").mkdir(parents=True)
-            exe = _touch(pack / "TOOLS" / "BethINI" / "BethINI.exe")
-            cfg = exe.parent / "BethINI.ini"
-            cfg.write_bytes(b"sGamePath=D:\\TAKEALOOK\\Stock Game\\\r\n")
-            cfg.chmod(stat.S_IRUSR)
+            cfg = _touch(pack / "TOOLS" / "BethINI" / "BethINI.exe").parent / "BethINI.ini"
+            cfg.write_bytes(b"sGamePath=D:\\Before\\Stock Game\\\r\n")
+            ini = pack / "ModOrganizer.ini"
+            _write_bytes(
+                ini,
+                "[customExecutables]\r\nsize=1\r\n1\\binary=D:/Before/TOOLS/BethINI/BethINI.exe\r\n1\\title=BethINI\r\n"
+                "[Settings]\r\nbase_directory=D:/Before\r\n",
+            )
+            before = ini.read_bytes()
+            cfg.chmod(stat.S_IREAD)
             try:
-                ini = pack / "ModOrganizer.ini"
-                _write_bytes(ini, f"[customExecutables]\r\nsize=1\r\n1\\binary={_posix(exe)}\r\n1\\title=BethINI\r\n")
+                self.assertTrue(any("쓰기 권한" in w for w in _patch(ini, pack, dry_run=True).warnings))
                 report = _patch(ini, pack)
-                self.assertTrue(report.ok)
-                self.assertEqual((), report.external)
-                self.assertTrue(any("쓰기 권한" in w for w in report.warnings))
-                self.assertIn(b"D:\\TAKEALOOK", cfg.read_bytes())
+                self.assertEqual((False, False, ()), (report.ok, report.changed, report.external))
+                self.assertEqual(before, ini.read_bytes())
             finally:
-                cfg.chmod(stat.S_IRUSR | stat.S_IWUSR)
+                cfg.chmod(stat.S_IREAD | stat.S_IWRITE)
+            self.assertTrue(_patch(ini, pack).ok)
+            for path in (ini, cfg):
+                self.assertNotIn(b"Before", path.read_bytes())
 
     def test_ansi_config_is_not_given_non_ascii_paths(self) -> None:
         from mo2_path_wizard.external import ExternalTarget, check_change

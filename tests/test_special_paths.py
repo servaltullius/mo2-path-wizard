@@ -14,6 +14,7 @@ from mo2_path_wizard.patcher import (
     inspect_custom_executables,
     patch_modorganizer_ini,
 )
+from mo2_path_wizard.paths import find_absolute_paths
 
 SPECIAL_NAMES = ("Pack, v2", "Pack; v2", "Pack=v2", "Pack,v2;x=1", "팩, 새 버전", "Pack v2", "Pack - v2")
 
@@ -221,6 +222,21 @@ class TestSpecialFolderNames(unittest.TestCase):
             _patch(ini)
             self.assertIn(other, ini.read_bytes())
             self._assert_all_point_to(ini, pack)
+
+    def test_names_with_separators_are_found_in_every_notation(self) -> None:
+        for name in ("Pack, v2", "Pack, 모드", "Pack;", "모드; 팩"):
+            path = f"D:/{name}/mods/a/b.exe"
+            for separator in ("/", "\\", "\\\\"):
+                with self.subTest(name=name, separator=separator):
+                    self.assertIn(path, find_absolute_paths(path.replace("/", separator)))
+
+    def test_web_addresses_and_comments_are_not_network_paths(self) -> None:
+        # `//github.com/...`를 폴더로 보고 있는지 확인하면 Windows가 그 서버에 접속하느라 수십 초를 기다린다.
+        for text in ('"https://github.com/a/b"', "url=http://example.com/a/b.json", "// see tools/readme"):
+            with self.subTest(text=text):
+                self.assertEqual([], find_absolute_paths(text))
+        self.assertEqual(["D:/a/b.exe"], find_absolute_paths('"file:///D:/a/b.exe"'))
+        self.assertEqual(["//nas/share/a.exe"], find_absolute_paths('"\\\\\\\\nas\\\\share\\\\a.exe"'))
 
     def test_plugin_path_broken_by_v1_1_1_can_move_again(self) -> None:
         with TemporaryDirectory() as td:
