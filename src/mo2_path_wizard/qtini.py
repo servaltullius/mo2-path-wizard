@@ -121,7 +121,7 @@ def plain_text(raw: str) -> str:
 def unescape_string(raw: str) -> str:
     """Qt INI 값(따옴표/이스케이프 포함)을 실제 문자열로 되돌린다.
 
-    `\\xNN`은 Qt처럼 16진수를 탐욕적으로 읽어 한 문자(코드 포인트)로 만든다.
+    `\\xNN`은 Qt처럼 16진수를 탐욕적으로 읽어 한 문자로 만든다. 너무 길면 Qt처럼 아래 16비트만 쓴다.
     여러 값(`a, b`) 목록은 다루지 않고 하나의 문자열로 취급한다.
     """
     out: list[str] = []
@@ -146,7 +146,7 @@ def unescape_string(raw: str) -> str:
             if j == i + 2:
                 out.append("x")
             else:
-                out.append(chr(int(raw[i + 2 : j], 16)))
+                out.append(chr(int(raw[i + 2 : j], 16) & 0xFFFF))
             i = j
             continue
         if nxt in "01234567":

@@ -1,8 +1,10 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
-from mo2_path_wizard.packs import find_pack, pack_above
+from mo2_path_wizard import packs
+from mo2_path_wizard.packs import find_pack, packs_in, pack_above
 
 from test_other_packs import _base, _make_pack
 
@@ -126,6 +128,50 @@ class TestFindPack(unittest.TestCase):
             pack = _pack(base / "Pack")
             self.assertEqual((pack, pack / "ModOrganizer.ini"), pack_above(pack / "tools"))
             self.assertIsNone(pack_above(base))
+
+
+class TestPacksIn(unittest.TestCase):
+    def test_finds_every_pack_once_and_skips_what_is_not_one(self) -> None:
+        with TemporaryDirectory() as td:
+            base = _base(td)
+            one, two = _make_pack(base / "One"), _make_pack(base / "Games" / "Two")
+            split = base / "Split"  # MO2만 따로 둔 구성
+            for folder in ("MO2", "mods", "profiles"):
+                (split / folder).mkdir(parents=True)
+            (split / "MO2" / "ModOrganizer.exe").write_bytes(b"")
+            mods = _make_pack(base / "Elsewhere" / "Mods")
+            linked = base / "AppData" / "Instance"  # 모드를 다른 곳에 둔 인스턴스
+            for home in (one, two, split / "MO2", one / "backup", base / "Leftover"):
+                home.mkdir(exist_ok=True)
+                (home / "ModOrganizer.ini").write_text("[General]\n", encoding="utf-8")
+            linked.mkdir(parents=True)
+            (linked / "ModOrganizer.ini").write_text(f"[Settings]\nbase_directory={mods.as_posix()}\n", encoding="utf-8")
+            _make_pack(base / "Windows" / "Hidden")
+            (base / "Windows" / "Hidden" / "ModOrganizer.ini").write_text("[General]\n", encoding="utf-8")
+
+            found = list(packs_in([base / "Games", base, base / "missing"]))
+            self.assertEqual({one, two, split}, {root for root, _ in found})
+            self.assertEqual(split / "MO2" / "ModOrganizer.ini", dict(found)[split])
+            self.assertEqual(3, len(found))
+            self.assertEqual([linked], [root for root, _ in packs_in([base / "AppData"])])
+
+    def test_backup_ini_is_not_taken_for_the_real_one(self) -> None:
+        with TemporaryDirectory() as td:
+            pack = _base(td) / "Pack"
+            for folder in ("0backup", "MO2", "mods"):
+                (pack / folder).mkdir(parents=True)
+            (pack / "MO2" / "ModOrganizer.exe").write_bytes(b"")
+            for home in ("0backup", "MO2"):
+                (pack / home / "ModOrganizer.ini").write_text(f"[Settings]\nbase_directory={pack.as_posix()}\n", encoding="utf-8")
+            with mock.patch.object(packs, "_child_dirs", lambda folder: sorted(d for d in folder.iterdir() if d.is_dir())):
+                self.assertEqual([(pack, pack / "MO2" / "ModOrganizer.ini")], list(packs_in([pack.parent])))
+
+    def test_near_packs_come_first(self) -> None:
+        with TemporaryDirectory() as td:
+            base = _base(td)
+            for name in ("A/B/Deep", "Z"):
+                (_make_pack(base / name) / "ModOrganizer.ini").write_text("[General]\n", encoding="utf-8")
+            self.assertEqual(["Z", "Deep"], [root.name for root, _ in packs_in([base])])
 
 
 if __name__ == "__main__":

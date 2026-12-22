@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from os.path import exists, isdir, isfile  # Path.is_file() 등과 달리 권한이 없는 폴더에서 오류를 내지 않는다
 from pathlib import Path
@@ -14,6 +15,11 @@ _INI = "ModOrganizer.ini"
 _EXE = "ModOrganizer.exe"
 _MODS = ("mods", "profiles")
 _GAMES = ("Stock Game", "StockGame", "Game Root", "GameRoot")
+# 모드팩을 둘 리 없고 폴더가 아주 많은 곳
+_NOT_SEARCHED = {
+    "$recycle.bin", "$windows.~bt", "appdata", "node_modules", "perflogs", "program files", "program files (x86)",
+    "programdata", "recovery", "system volume information", "windows", "windows.old", "windowsapps", "wpsystem",
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,7 @@ class PackSearch:
     ini: Path | None = None  # root의 ModOrganizer.ini
     choices: tuple[Path, ...] = ()
     problem: str = ""
+    folder: Path | None = None  # problem일 때 찾아본 폴더
     advice: tuple[str, ...] = ()  # problem일 때 할 일
 
 
@@ -38,7 +45,8 @@ def find_pack(chosen: str | Path) -> PackSearch:
     if not exists(path):
         return PackSearch(
             problem="폴더를 찾을 수 없습니다",
-            advice=(str(path), "이름이 바뀌었거나 드라이브가 연결되지 않았을 수 있습니다. 다시 골라 주세요."),
+            folder=path,
+            advice=("이름이 바뀌었거나 드라이브가 연결되지 않았을 수 있습니다. 다시 골라 주세요.",),
         )
     folder = path if isdir(path) else path.parent
 
@@ -54,6 +62,7 @@ def find_pack(chosen: str | Path) -> PackSearch:
     if isfile(folder / _EXE):
         return PackSearch(
             problem=f"MO2는 있지만 설정 파일({_INI})이 없습니다",
+            folder=folder,
             advice=(
                 "MO2를 아직 켠 적이 없으면 한 번 실행해서 설정을 마친 뒤 다시 검사해 주세요.",
                 "MO2에서 인스턴스를 따로 만들었으면 그 인스턴스 폴더를 고르세요. "
@@ -62,8 +71,31 @@ def find_pack(chosen: str | Path) -> PackSearch:
         )
     return PackSearch(
         problem="이 폴더에서 MO2를 찾지 못했습니다",
-        advice=(str(folder), f"{_EXE}와 {_INI}가 있는 폴더를 골라 주세요."),
+        folder=folder,
+        advice=(f"{_EXE}와 {_INI}가 있는 폴더를 골라 주세요.", "모드팩 안의 mods나 tools 폴더, 또는 바로 윗폴더를 골라도 찾을 수 있습니다."),
     )
+
+
+def packs_in(folders: Iterable[Path], max_depth: int = 3) -> Iterator[tuple[Path, Path]]:
+    """폴더들의 아래를 얕은 곳부터 훑어, 찾는 대로 (모드팩, INI)를 내놓는다."""
+    found: set[Path] = set()
+    level = list(folders)
+    for depth in range(max_depth + 1):
+        below: list[Path] = []
+        for folder in level:
+            if isfile(folder / _INI):
+                # 드라이브 맨 위 등에 INI만 남아 있기도 하므로, 모드가 어디 있는지 알 수 있을 때만 모드팩이다.
+                linked = folder != folder.parent and linked_instance(base_directory(folder / _INI))
+                if _is_pack(folder) or linked:
+                    root = pack_of(folder)
+                    if root not in found:
+                        found.add(root)
+                        best = find_pack(root)  # 먼저 만난 INI가 백업일 수 있다
+                        yield root, best.ini if best.root == root else folder / _INI
+                    continue  # 모드팩 안쪽의 백업 등은 다른 모드팩이 아니다
+            if depth < max_depth:
+                below += [d for d in _child_dirs(folder) if d.name.lower() not in _NOT_SEARCHED]
+        level = below
 
 
 def _is_pack(folder: Path) -> bool:

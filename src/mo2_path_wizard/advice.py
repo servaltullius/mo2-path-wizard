@@ -6,127 +6,196 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from .packs import PackSearch
 from .patcher import PatchReport
 
 Tone = Literal["plain", "fix", "good", "attention", "bad"]
+TaskKind = Literal["original", "game", "unwritable", "missing", "unchecked", "other"]
 
 
 @dataclass(frozen=True)
-class Advice:
+class Item:
+    """펼쳐 보았을 때 나오는 한 줄. 바뀌는 값이 있으면 before와 after를 채운다."""
+
+    name: str
+    before: str = ""
+    after: str = ""
+
+
+@dataclass(frozen=True)
+class Change:
+    title: str
+    summary: str
+    items: tuple[Item, ...] = ()
+
+
+@dataclass(frozen=True)
+class Task:
+    """자동으로 고칠 수 없어 사용자가 확인하거나 해야 할 일."""
+
+    kind: TaskKind
+    title: str
+    text: str
+    items: tuple[Item, ...] = ()
+
+
+@dataclass(frozen=True)
+class Verdict:
     tone: Tone
     headline: str
-    lines: tuple[str, ...] = ()  # 무엇이 어떻게 되는지
-    notes: tuple[str, ...] = ()  # 사용자가 확인하거나 해야 할 일
+    text: str
+    status: str  # 모드팩 목록에 쓰는 짧은 말
+    action: str = ""  # 고칠 것이 있을 때 버튼에 쓸 말
+    moved: tuple[str, str] | None = None  # (옮기기 전, 지금)
+    changes: tuple[Change, ...] = ()
+    tasks: tuple[Task, ...] = ()
+    kept: tuple[str, ...] = ()  # 다른 모드팩으로 보고 그대로 둔 폴더
 
 
-def _windows(path: str) -> str:
-    return path.replace("/", "\\")
+def windows_path(path: object) -> str:
+    return str(path).replace("/", "\\")
 
 
-def _names(names: Iterable[str], limit: int = 3) -> str:
-    unique = list(dict.fromkeys(n for n in names if n))
+def _ini_path(value: str) -> str:
+    """INI에 적힌 그대로의 경로. INI에서는 역슬래시를 두 번 쓴다."""
+    return windows_path(value.replace("\\\\", "\\"))
+
+
+def names(values: Iterable[str], limit: int = 4) -> str:
+    unique = list(dict.fromkeys(v for v in values if v))
     more = f" 외 {len(unique) - limit}개" if len(unique) > limit else ""
     return ", ".join(unique[:limit]) + more
 
 
-def change_lines(report: PatchReport) -> tuple[str, ...]:
-    """고치는(또는 고친) 것을 종류별로 한 줄씩."""
-    lines: list[str] = []
-    if report.root_moves:
-        old, new = min(report.root_moves, key=lambda move: len(move[0]))
-        lines.append(f"옮긴 위치: {_windows(old)} → {_windows(new)}")
+_KEYS = {"workingDirectory": ": 작업 폴더", "arguments": ": 실행 인자"}
+
+
+def _changed(name: str, before: str, after: str, *, key: str = "") -> Item:
+    if key == "arguments":  # 경로가 아닌 글도 있으므로 INI의 이스케이프만 푼다
+        before, after = (value.replace("\\\\", "\\").replace('\\"', '"') for value in (before, after))
+    else:
+        before, after = _ini_path(before), _ini_path(after)
+    name += _KEYS.get(key, "")
+    if before == after:  # 이름에 쉼표나 세미콜론이 든 폴더는 따옴표가 없으면 MO2가 중간까지만 읽는다
+        return Item(f"{name} (따옴표가 없어 MO2가 잘못 읽던 값)", after=after)
+    return Item(name, before, after)
+
+
+def _changes(report: PatchReport, *, done: bool) -> tuple[Change, ...]:
+    out: list[Change] = []
     if report.fixed:
-        lines.append(f"실행 항목 {len(report.fixed)}개: {_names(report.fixed)}")
-    if report.game_change:
-        lines.append(f"게임 폴더: {_windows(report.game_change[1])}")
-    if report.base_change:
-        lines.append(f"모드팩 폴더: {_windows(report.base_change[1])}")
+        items = tuple(
+            _changed(title, before, after, key=key)
+            for title, values in zip(report.fixed, report.fixed_values)
+            for key, before, after in values
+        )
+        out.append(Change(f"실행 항목 {len(report.fixed)}개", names(report.fixed), items))
+    for title, change in (("게임 폴더", report.game_change), ("모드팩 폴더", report.base_change)):
+        if change:
+            item = _changed(title, *change)
+            out.append(Change(title, item.after, (item,)))
     if report.other_changes:
-        lines.append(f"MO2 설정 {report.other_changes}곳(다운로드 폴더, 최근에 연 폴더 등)")
+        out.append(Change(f"MO2 설정 {report.other_changes}곳", "다운로드 폴더, 최근에 연 폴더 등"))
     if report.external:
-        lines.append(f"툴 설정 파일 {len(report.external)}개: {_names(c.tool for c in report.external)}")
+        items = tuple(
+            Item(f"{c.tool} ({c.count}줄)", after=windows_path(c.path))
+            for c in report.external
+        )
+        out.append(Change(f"툴 설정 파일 {len(report.external)}개", names(c.tool for c in report.external), items))
     if report.added:
-        lines.append(f"실행 목록에 없던 툴 {len(report.added)}개 추가: {_names(report.added)}")
-    return tuple(lines)
+        title = f"실행 목록에 {'추가한' if done else '추가할'} 툴 {len(report.added)}개"
+        out.append(Change(title, names(report.added), tuple(map(Item, report.added)) if len(report.added) > 4 else ()))
+    return tuple(out)
 
 
-def _kept_lines(report: PatchReport) -> tuple[str, ...]:
-    kept = [_windows(folder) for folder in report.kept_packs if folder not in report.original_candidates]
-    return (f"다른 모드팩의 경로로 보여 그대로 둔 폴더: {_names(kept)}",) if kept else ()
-
-
-def _remaining_notes(report: PatchReport) -> list[str]:
-    """고친 뒤에도 남아서 사용자가 봐야 할 것."""
-    notes: list[str] = []
+def _tasks(report: PatchReport) -> tuple[Task, ...]:
+    out: list[Task] = []
+    if report.unwritable:
+        out.append(
+            Task(
+                "unwritable",
+                "쓸 수 없는 파일이 있습니다",
+                "파일 속성에서 '읽기 전용'을 푼 뒤 다시 검사해 주세요. 그 전에는 고칠 수 없습니다.",
+                tuple(Item(windows_path(p)) for p in report.unwritable),
+            )
+        )
     if report.original_candidates:
-        folders = _names(_windows(folder) for folder in report.original_candidates)
-        notes.append(
-            f"이 모드팩을 복사하거나 옮기기 전의 폴더인지 알 수 없어 그대로 둔 경로가 있습니다: {folders}. "
-            "맞으면 위의 '원래 폴더'에서 고르고, 다른 모드팩이면 그대로 두세요."
+        out.append(
+            Task(
+                "original",
+                "이 모드팩이 원래 있던 폴더인가요?",
+                "아래 폴더를 가리키는 경로가 남아 있습니다. 옮기거나 복사하기 전의 폴더면 알려 주세요. "
+                "다른 모드팩이면 그대로 두면 됩니다.",
+                tuple(Item(windows_path(folder)) for folder in report.original_candidates),
+            )
         )
     if not report.game_found:
-        notes.append("게임 폴더(Stock Game)를 찾지 못했습니다. '세부 설정'의 'Stock Game 경로'에서 골라 주세요.")
+        out.append(
+            Task("game", "게임 폴더를 찾지 못했습니다", "SkyrimSE.exe 같은 게임 실행 파일이 든 폴더를 골라 주세요. 보통 Stock Game이라는 이름입니다.")
+        )
     if report.missing_binaries:
-        names = _names(e.title or f"{e.index}번 항목" for e in report.missing_binaries)
-        notes.append(
-            f"실행 파일을 찾지 못한 항목이 {len(report.missing_binaries)}개 있습니다: {names}. "
-            "지운 툴이면 MO2의 실행 파일 목록에서 빼고, 다른 곳에 있으면 그 위치로 바꿔 주세요."
+        out.append(
+            Task(
+                "missing",
+                f"실행 파일이 없는 항목 {len(report.missing_binaries)}개",
+                "지운 툴이면 MO2의 실행 파일 목록에서 빼고, 다른 곳에 있으면 그 위치로 바꿔 주세요.",
+                tuple(Item(e.title or f"{e.index}번 항목", after=_ini_path(e.binary)) for e in report.missing_binaries),
+            )
         )
     if report.unchecked:
-        notes.append(
-            f"실행 파일이 있는지 확인할 수 없는 항목이 {len(report.unchecked)}개 있습니다: {_names(report.unchecked)}. "
-            "MO2에서 실행되는지 확인해 주세요."
+        out.append(
+            Task(
+                "unchecked",
+                f"실행되는지 알 수 없는 항목 {len(report.unchecked)}개",
+                "경로가 비어 있거나 상대 경로라 파일이 있는지 확인하지 못했습니다. MO2에서 실행해 보세요.",
+                tuple(map(Item, report.unchecked)),
+            )
         )
-    notes.extend(report.unsolved)
-    return notes
+    out.extend(Task("other", "고치지 못한 것이 있습니다", text) for text in report.unsolved)
+    return tuple(out)
 
 
-def describe_check(report: PatchReport, *, mo2_running: bool = False) -> Advice:
+def places(report: PatchReport) -> int:
+    """옛 위치에서 새 위치로 고치는 곳의 수. 새로 추가하는 툴은 세지 않는다."""
+    paths = len(report.fixed) + bool(report.game_change) + bool(report.base_change)
+    return paths + report.other_changes + len(report.external)
+
+
+def describe(report: PatchReport, *, done: bool = False) -> Verdict:
+    """done이 False면 검사 결과, True면 고친 결과를 설명한다."""
     if not report.ok:
-        return Advice("bad", "검사하지 못했습니다", tuple(report.summary.splitlines()))
-    notes = _remaining_notes(report)
-    if not report.changed:
-        if notes:
-            return Advice("attention", "자동으로 고칠 수 있는 경로가 없습니다", _kept_lines(report), tuple(notes))
-        found = f"등록된 실행 항목 {report.executable_count}개의 실행 파일을 모두 찾았습니다."
-        found = found if report.executable_count else "MO2에 등록된 실행 항목이 없습니다."
-        return Advice("good", "고칠 것이 없습니다", (found, *_kept_lines(report)))
+        lines = [line.removeprefix("- warn: ") for line in report.summary.splitlines()]
+        headline = "고치지 못했습니다" if done else "검사하지 못했습니다"
+        return Verdict("bad", headline, "\n".join(lines), "검사하지 못함")
 
-    before = []
-    if mo2_running:
-        before.append("이 모드팩의 MO2가 켜져 있습니다. 적용하기 전에 MO2를 종료해 주세요.")
-    if report.unwritable:
-        names = _names(p.name for p in report.unwritable)
-        before.append(
-            f"쓸 수 없는 파일이 있어 이대로는 적용할 수 없습니다: {names}. "
-            "파일 속성에서 '읽기 전용'을 푼 뒤 다시 검사해 주세요."
-        )
-    lines = change_lines(report)
-    if report.added and len(lines) == 1:
-        paths_are_fine = () if notes else ("경로는 고칠 것이 없습니다.",)
-        headline, lines = "실행 목록에 추가할 툴을 찾았습니다", (*lines, *paths_are_fine)
-    else:
-        headline = "고칠 것을 찾았습니다"
-    return Advice("fix", headline, (*lines, *_kept_lines(report)), tuple(before + notes))
+    count, added, tasks = places(report), len(report.added), _tasks(report)
+    moved = None
+    if report.root_moves:
+        old, new = min(report.root_moves, key=lambda move: len(move[0]))
+        moved = windows_path(old), windows_path(new)
+    candidates = set(report.original_candidates)
+    shown = {
+        "moved": moved,
+        "changes": _changes(report, done=done),
+        "tasks": tasks,
+        "kept": tuple(windows_path(folder) for folder in report.kept_packs if folder not in candidates),
+    }
+    to_check = f"확인할 것 {len(tasks)}가지"
+    if done and report.changed:
+        headline = f"{count}곳을 고쳤습니다" if count else f"툴 {added}개를 추가했습니다"
+        text = "MO2를 켜서 확인해 보세요." + (" 직접 확인할 것이 남아 있습니다." if tasks else "")
+        return Verdict("good", headline, text, to_check if tasks else "정상", **shown)
+    if count:
+        headline = f"{count}곳이 옛 위치를 가리킵니다" if moved else f"고칠 곳이 {count}군데 있습니다"
+        text = "오른쪽 내용을 확인하고 고치면 됩니다. 고친 뒤에도 되돌릴 수 있습니다."
+        return Verdict("fix", headline, text, f"고칠 곳 {count}군데", f"{count}곳 고치기", **shown)
 
-
-def describe_applied(report: PatchReport) -> Advice:
-    if not report.ok:
-        lines = report.summary.splitlines()
-        reasons = tuple(line.removeprefix("- warn: ") for line in lines if line.startswith("- warn: "))
-        return Advice("bad", "적용하지 못했습니다", tuple(line for line in lines if not line.startswith("- warn: ")), reasons)
-    if not report.changed:
-        return describe_check(report)
-    closing = "MO2를 켜서 확인해 보세요. 이 창을 닫기 전에는 '되돌리기'로 되돌릴 수 있습니다."
-    lines = (*change_lines(report), *_kept_lines(report), closing)
-    return Advice("good", "고쳤습니다", lines, tuple(_remaining_notes(report)))
-
-
-def describe_search(search: PackSearch) -> Advice:
-    """모드팩을 하나로 정하지 못했을 때."""
-    if search.choices:
-        return Advice(
-            "attention", f"모드팩이 {len(search.choices)}개 있습니다", ("위의 '모드팩 고르기'에서 고칠 모드팩을 골라 주세요.",)
-        )
-    return Advice("attention", search.problem, search.advice)
+    can_add = f"툴 {added}개 추가하기" if added else ""
+    if tasks:
+        text = "자동으로 고칠 수 있는 경로는 없습니다. 오른쪽 내용을 확인해 주세요."
+        return Verdict("attention", f"확인할 것이 {len(tasks)}가지 있습니다", text, to_check, can_add, **shown)
+    if added:
+        text = "경로는 고칠 것이 없습니다. 원하면 설치된 툴을 MO2의 실행 목록에 추가할 수 있습니다."
+        return Verdict("good", "경로가 모두 올바릅니다", text, f"정상, 추가할 툴 {added}개", can_add, **shown)
+    text = f"실행 항목 {report.executable_count}개의 실행 파일을 모두 찾았습니다."
+    text = text if report.executable_count else "MO2에 등록된 실행 항목이 없습니다."
+    return Verdict("good", "고칠 것이 없습니다", text, "정상", **shown)

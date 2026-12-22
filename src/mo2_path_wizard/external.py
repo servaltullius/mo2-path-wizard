@@ -55,6 +55,7 @@ class ExternalChange:
     changed_lines: tuple[tuple[str, str], ...]  # (이전 줄, 이후 줄) — sensitive면 비어 있음
     count: int
     sensitive: bool
+    old_bytes: bytes
     new_bytes: bytes
 
 
@@ -185,19 +186,24 @@ def plan_change(target: ExternalTarget, rules: list[Rule]) -> ExternalChange | N
         changed_lines=() if target.sensitive else tuple(pairs),
         count=len(pairs),
         sensitive=target.sensitive,
+        old_bytes=raw,
         new_bytes=new_bytes,
     )
 
 
 def write_change(change: ExternalChange, *, backup: bool) -> Path | None:
-    """변경을 쓰고 백업 경로를 돌려준다."""
-    bak = write_backup(change.path, change.path.read_bytes()) if backup else None
+    """변경을 쓰고 백업 경로를 돌려준다. 읽은 뒤에 파일이 바뀌었으면 쓰지 않고 OSError를 낸다."""
+    if change.path.read_bytes() != change.old_bytes:
+        raise OSError("고치는 사이에 다른 프로그램이 바꿨습니다")
+    bak = write_backup(change.path, change.old_bytes) if backup else None
     write_file(change.path, change.new_bytes)
     return bak
 
 
-def describe_changes(changes: list[ExternalChange] | tuple[ExternalChange, ...], *, max_lines: int = 3) -> str:
-    """사람이 읽을 외부 설정 변경 목록. 민감한 파일(API 키 등)은 줄 내용을 보여 주지 않는다."""
+def describe_changes(
+    changes: list[ExternalChange] | tuple[ExternalChange, ...], *, max_lines: int | None = 3
+) -> str:
+    """사람이 읽을 외부 설정 변경 목록. max_lines가 None이면 모든 줄을 적는다. 민감한 파일(API 키 등)의 줄은 적지 않는다."""
     out: list[str] = []
     for c in changes:
         out.append(f"- [{c.tool}] {c.path} ({c.count}줄)")
@@ -207,6 +213,6 @@ def describe_changes(changes: list[ExternalChange] | tuple[ExternalChange, ...],
         for before, after in c.changed_lines[:max_lines]:
             out.append(f"    - {before.strip()}")
             out.append(f"    + {after.strip()}")
-        if c.count > max_lines:
+        if max_lines is not None and c.count > max_lines:
             out.append(f"    ... 외 {c.count - max_lines}줄")
     return "\n".join(out)

@@ -16,7 +16,7 @@ import difflib
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -103,6 +103,7 @@ class PatchReport:
     # 경로를 그대로 둔 폴더 가운데 이 모드팩의 원래 폴더일 수도 있는 것. 맞으면 PatchOptions.original_root로 알려 준다.
     original_candidates: tuple[str, ...] = ()
     fixed: tuple[str, ...] = ()  # 값을 고친 기존 실행 항목의 제목
+    fixed_values: tuple[tuple[tuple[str, str, str], ...], ...] = ()  # fixed와 같은 순서로, 항목마다 바뀐 (키, 이전 값, 새 값)
     unchecked: tuple[str, ...] = ()  # 경로가 비었거나 절대 경로가 아니라 실행 파일이 있는지 모르는 항목의 제목
     kept_packs: tuple[str, ...] = ()  # 다른 모드팩으로 보고 경로를 그대로 둔 폴더
     unsolved: tuple[str, ...] = ()  # 고치지 못했거나 건너뛴 것의 설명. 위의 다른 항목에 든 것은 뺀다
@@ -812,6 +813,7 @@ def _new_entry_lines(idx: int, spec: ExecutableSpec, binary: Path, args: str) ->
 @dataclass
 class _ExeResult:
     fixed: list[str] = field(default_factory=list)
+    fixed_values: list[tuple[tuple[str, str, str], ...]] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
     not_found: list[str] = field(default_factory=list)
 
@@ -835,7 +837,7 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
     # 1) 기존 항목 갱신 — 줄 번호가 바뀌지 않도록 새 항목 추가보다 먼저 한다.
     for idx, kv in entries.items():
         title = kv.get("title", ("", -1))[0]
-        original_lines = [(line, ini.lines[line]) for _, line in kv.values()]
+        original_lines = [(key, line, ini.lines[line]) for key, (_, line) in kv.items()]
 
         binary_changed = False
         new_bin = kv["binary"][0] if "binary" in kv else ""
@@ -875,8 +877,12 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
             if new_args != old_args:
                 ini.set_line(line, f"{idx}\\arguments", new_args)
 
-        if any(ini.lines[line] != before for line, before in original_lines):
+        changed = [(key, before, ini.lines[line]) for key, line, before in original_lines if ini.lines[line] != before]
+        if changed:
             result.fixed.append(qtini.unescape_string(title) or f"{idx}번 항목")
+            result.fixed_values.append(
+                tuple((key, *(qtini.plain_text(text.strip().partition("=")[2]) for text in texts)) for key, *texts in changed)
+            )
 
     # 2) 누락 실행 파일 자동 추가 — 기존 항목 뒤(섹션 끝)에만 넣는다.
     if options.auto_add_missing:
@@ -1050,8 +1056,12 @@ def patch_modorganizer_ini(
     tool_root: Path | None,
     options: PatchOptions,
     confirmed: PatchReport | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> PatchReport:
-    """confirmed를 주면 그 검사 결과와 똑같은 내용일 때만 쓰고, 다르면 PlanChangedError를 낸다."""
+    """confirmed를 주면 그 검사 결과와 똑같은 내용일 때만 쓰고, 다르면 PlanChangedError를 낸다.
+
+    before_write는 첫 파일을 쓰기 바로 전에 부른다. 여기서 예외를 내면 아무것도 쓰지 않는다.
+    """
     if not ini_path.exists():
         return PatchReport(ok=False, changed=False, summary=f"INI not found: {ini_path}", diff="")
 
@@ -1141,6 +1151,7 @@ def patch_modorganizer_ini(
         external=tuple(external),
         original_candidates=tuple(sorted(plan.origin.unsure)),
         fixed=tuple(exe.fixed),
+        fixed_values=tuple(exe.fixed_values),
         unchecked=tuple(unchecked),
         kept_packs=tuple(kept_packs),
         unsolved=tuple(unsolved),
@@ -1184,8 +1195,13 @@ def patch_modorganizer_ini(
     if options.dry_run:
         return PatchReport(ok=True, changed=True, summary=summary, diff=diff, **report_fields)
 
-    if confirmed is not None and (diff, tuple(external)) != (confirmed.diff, confirmed.external):
+    before, after = (text.encode("utf-8", errors="surrogateescape") for text in (original_text, new_text))
+    if confirmed is not None and (
+        (diff, tuple(external)) != (confirmed.diff, confirmed.external) or ini_path.read_bytes() != before
+    ):
         raise PlanChangedError("확인하는 사이에 파일이 바뀌었습니다.")
+    if before_write is not None:
+        before_write()
 
     # INI를 마지막에 쓰고, 하나라도 못 쓰면 이미 쓴 것도 되돌린다. 일부만 새 위치를 가리키면
     # 다시 적용할 때 남은 옛 경로가 원본인지 다른 모드팩인지 구분할 수 없다.
@@ -1194,12 +1210,11 @@ def patch_modorganizer_ini(
     write_errors: list[str] = []
     for change in external:
         try:
-            original = change.path.read_bytes()
             bak = write_change(change, backup=options.backup)
         except OSError as e:
             write_errors.append(f"툴 설정 파일을 쓰지 못함: {change.path} ({e})")
             continue
-        written.append(WrittenFile(change.path, original, change.new_bytes))
+        written.append(WrittenFile(change.path, change.old_bytes, change.new_bytes))
         if bak:
             backups.append(bak)
 
@@ -1238,7 +1253,8 @@ def patch_modorganizer_ini(
 
     if ini_changed:
         try:
-            before, after = (text.encode("utf-8", errors="surrogateescape") for text in (original_text, new_text))
+            if ini_path.read_bytes() != before:
+                raise OSError("고치는 사이에 다른 프로그램이 바꿨습니다")
             if options.backup:
                 backups.append(write_backup(ini_path, before))
             write_file(ini_path, after)
