@@ -121,7 +121,9 @@ class TestRetryAfterFailure(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertIn("다시 적용하면", report.summary)
             self.assertIn("다시 적용하면", out.getvalue())
-            self.assertEqual([other], [c.path for c in report.external])
+            # 하나라도 못 쓰면 먼저 쓴 툴 설정도 되돌린다.
+            self.assertEqual(((), False), (report.external, report.changed))
+            self.assertEqual(b'{"dir": "D:\\\\Old\\\\mods"}', other.read_bytes())
             self.assertEqual(before, ini.read_bytes())
 
             report = patch_modorganizer_ini(

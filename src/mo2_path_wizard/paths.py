@@ -118,6 +118,25 @@ def path_spans(value: str, paths: Iterable[str]) -> list[tuple[int, int]]:
     return spans
 
 
+def mentions_path(text: str, path: Path | str) -> bool:
+    """text에 path 자신이나 그 아래 경로가 적혀 있는지(폴더 이름의 `,` `;`도 이름의 일부로 본다)."""
+    return any(
+        _has_start_boundary(text, m.start())
+        for form in path_forms(path)
+        for m in re.finditer(re.escape(form) + r"(?=[\\/\"'<>\r\n]|$)", text, re.IGNORECASE)
+    )
+
+
+def keep_rules(path: str) -> list[Rule]:
+    """더 짧은 규칙이 있어도 path와 그 아래는 그대로 두는 규칙."""
+    return [(form, form) for form in path_forms(path)]
+
+
+def new_paths(rules: Iterable[Rule]) -> set[str]:
+    """규칙이 옮겨 갈 새 경로(그대로 두는 규칙은 제외)."""
+    return {new for old, new in rules if old != new}
+
+
 def _extends_name(old: str, new: str) -> bool:
     """new가 old와 같은 자리에 있고 폴더 이름만 더 긴지(예: D:/Pack -> D:/Pack, v2)."""
     return new.lower().startswith(old.lower()) and new[len(old)] not in "/\\"
@@ -131,6 +150,7 @@ def apply_replacements(value: str, replacements: list[Rule]) -> str:
     - Windows 경로이므로 대소문자를 구분하지 않는다.
     - 같은 옛 경로 규칙이 여러 개면 먼저 추가된 규칙이 우선한다.
     - 폴더 이름 뒤에 말만 붙인 이동이면, 이미 새 경로인 곳은 그대로 둔다.
+    - 옛 경로와 새 경로가 같은 규칙(keep_rules)에 걸린 곳은 원문 그대로 둔다.
     """
     rules: list[tuple[str, str, str]] = []
     seen: set[str] = set()
@@ -153,7 +173,7 @@ def apply_replacements(value: str, replacements: list[Rule]) -> str:
             for old, old_l, new in rules:
                 if not _matches_path(value, i, old_l):
                     continue
-                if _extends_name(old, new) and _matches_path(value, i, new):
+                if old == new or (_extends_name(old, new) and _matches_path(value, i, new)):
                     out.append(value[i : i + len(new)])
                     i += len(new)
                 else:

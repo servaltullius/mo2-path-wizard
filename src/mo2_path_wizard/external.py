@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import qtini
 from .fileio import write_file
-from .paths import Rule, apply_replacements, find_absolute_paths, split_lines_keepends
+from .paths import Rule, apply_replacements, new_paths, split_lines_keepends
 
 # 실행 파일 이름(소문자) -> (툴 이름, 실행 파일 폴더 기준 설정 파일 패턴들, 민감 정보 포함 여부)
 # 패턴의 각 구간은 대소문자를 구분하지 않으며 `*`는 임의의 한 구간이다.
@@ -126,12 +126,12 @@ def _encode(text: str, encoding: str, bom: bytes) -> bytes:
     return bom + text.encode(encoding, errors="surrogateescape" if encoding == "utf-8" else "strict")
 
 
-def read_paths(target: ExternalTarget) -> list[str]:
+def read_text(target: ExternalTarget) -> str:
+    """설정 파일의 내용. 읽을 수 없으면 빈 문자열."""
     try:
-        text, _, _, _ = _decode(target.path.read_bytes())
+        return _decode(target.path.read_bytes())[0]
     except (OSError, _UnsafeEncoding):
-        return []
-    return find_absolute_paths(text)
+        return ""
 
 
 def check_change(target: ExternalTarget, rules: list[Rule]) -> str | None:
@@ -146,7 +146,7 @@ def check_change(target: ExternalTarget, rules: list[Rule]) -> str | None:
     if not valid_utf:
         lines = split_lines_keepends(text)
         if any(apply_replacements(line, rules) != line for line in lines) and any(
-            not new.isascii() for _, new in rules
+            not new.isascii() for new in new_paths(rules)
         ):
             # ANSI(cp949 등) 파일에 UTF-8 한글 경로를 쓰면 툴이 깨진 경로로 읽는다.
             return "ANSI 인코딩 파일이라 한글 등이 들어간 새 경로를 안전하게 쓸 수 없습니다"
@@ -160,7 +160,7 @@ def _replace_line(line: str, rules: list[Rule], *, qt_ini: bool) -> str:
     if new == line or not qt_ini or "=" not in new:
         return new
     key, value = new.split("=", 1)
-    return f"{key}={qtini.quote_paths(value, {path for _, path in rules})}"
+    return f"{key}={qtini.quote_paths(value, new_paths(rules))}"
 
 
 def plan_change(target: ExternalTarget, rules: list[Rule]) -> ExternalChange | None:

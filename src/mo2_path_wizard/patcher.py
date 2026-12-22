@@ -16,13 +16,14 @@ import difflib
 import os
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from . import qtini
 from .executables import DEFAULT_EXECUTABLE_SPECS, ExecutableSpec, _FileIndex, locate_executable
-from .external import ExternalChange, check_change, find_config_targets, plan_change, read_paths, write_change
+from .external import ExternalChange, check_change, find_config_targets, plan_change, read_text, write_change
 from .fileio import write_file
 from .paths import (
     Rule,
@@ -30,6 +31,8 @@ from .paths import (
     build_replacements,
     find_absolute_paths,
     is_under,
+    keep_rules,
+    new_paths,
     normalize_slashes,
     path_forms,
     same_path_text,
@@ -38,7 +41,7 @@ from .paths import (
     to_posix,
 )
 from .presets import ArgContext, arg_preset_for, edition_from_game_name
-from .relocate import infer_root_moves
+from .relocate import Origin, infer_root_moves, looks_like_pack_dir
 
 # 테스트/외부 코드 호환용 이름
 _apply_replacements = apply_replacements
@@ -455,24 +458,25 @@ class _Plan:
     moves: list[tuple[str, str]]
     anchors: list[Path]
     warnings: list[str]
+    origin: Origin
+    ini_texts: list[str]  # 고치기 전 INI에서 경로가 들어가는 값들
 
     def new_roots(self) -> set[str]:
         """새 위치를 나타내는 경로들의 모든 표기."""
-        roots = {new for _, new in self.rules}
+        roots = new_paths(self.rules)
         for path in (self.instance_root, self.game_path, self.tool_root):
             if path is not None:
                 roots.update(path_forms(path))
         return roots
 
 
-def _collect_ini_paths(ini: _Ini, old_base_dir: str | None, old_game: str | None) -> list[str]:
-    paths: list[str] = [p for p in (old_base_dir, old_game) if p and "%" not in p]
-    for section in ("customExecutables", "recentDirectories", "Settings", "Plugins"):
-        for _, key, value in ini.items(section):
-            if section == "Settings" and not key.endswith("_directory"):
-                continue
-            paths.extend(find_absolute_paths(value))
-    return paths
+def _collect_ini_texts(ini: _Ini) -> list[str]:
+    return [
+        value
+        for section in ("customExecutables", "recentDirectories", "Settings", "Plugins")
+        for _, key, value in ini.items(section)
+        if section != "Settings" or key.endswith("_directory")
+    ]
 
 
 def _add_move(rules: list[Rule], moves: list[tuple[str, str]], old: str | None, new: Path | None) -> None:
@@ -488,23 +492,12 @@ def _add_move(rules: list[Rule], moves: list[tuple[str, str]], old: str | None, 
     rules.extend(built)
 
 
-def _looks_like_pack_dir(path: Path) -> bool:
-    try:
-        return path.is_dir() and (
-            (path / "mods").is_dir()
-            or (path / "profiles").is_dir()
-            or (path / "ModOrganizer.ini").is_file()
-            or (path / "ModOrganizer.exe").is_file()
-        )
-    except OSError:
-        return False
-
-
 def _keep_old_location(old_root: str, moves: list[tuple[str, str]]) -> bool:
     """옛 폴더를 그대로 둘지 판단한다.
 
     옛 폴더가 아직 있고, 그것이 모드팩 자체(복사 전 원본)도 아니고 옮겨지는 옛 모드팩 안쪽도 아니면
     일부러 따로 쓰는 폴더(예: 여러 모드팩이 같이 쓰는 툴 폴더)로 보고 바꾸지 않는다.
+    원본이 아닌 다른 모드팩은 Origin이 먼저 걸러 낸다.
     """
     old_dir = Path(normalize_slashes(old_root))
     try:
@@ -512,7 +505,7 @@ def _keep_old_location(old_root: str, moves: list[tuple[str, str]]) -> bool:
             return False
     except OSError:
         return False
-    if _looks_like_pack_dir(old_dir):
+    if looks_like_pack_dir(old_dir):
         return False
     return not any(is_under(old_root, moved_old) for moved_old, _ in moves)
 
@@ -538,11 +531,26 @@ def _add_inferred_moves(
     warnings: list[str],
     *,
     require_name_match: bool = False,
+    origin: Origin | None = None,
+    texts: Iterable[str] = (),
 ) -> None:
+    origin = origin or Origin(anchors[0])
     found = infer_root_moves(old_paths, anchors, require_name_match=require_name_match)
+    nearby = infer_root_moves(old_paths, anchors, min_votes=1)
+    origin.judge(found, nearby, texts)
+    for root in sorted(origin.other_packs):
+        rules.extend(keep_rules(root))
+    for root in sorted({m.old_root for m in (found if require_name_match else nearby)} & origin.other_packs):
+        note = (
+            f"다른 모드팩의 경로로 보고 그대로 둡니다: {root} "
+            "(이 모드팩을 복사한 원본이면, 원본 폴더의 이름을 잠시 바꾸고 다시 적용해 주세요)"
+        )
+        if note not in warnings:
+            warnings.append(note)
     # 바깥(짧은) 루트부터 처리해야 '옮겨지는 옛 모드팩 안쪽인지'를 판단할 수 있다.
     for move in sorted(found, key=lambda m: len(split_segments(m.old_root))):
-        _add_checked_move(rules, moves, move.old_root, move.new_root, warnings)
+        if not origin.is_other(move.old_root):
+            _add_checked_move(rules, moves, move.old_root, move.new_root, warnings)
 
 
 def _build_plan(
@@ -589,9 +597,19 @@ def _build_plan(
     for a in (instance_root, pack, tool_root):
         if a is not None and all(str(a).lower() != str(b).lower() for b in anchors):
             anchors.append(a)
-    _add_inferred_moves(rules, moves, _collect_ini_paths(ini, old_base_dir, old_game), anchors, warnings)
+    origin = Origin(instance_root, tool_root, ini.text())
+    old_locations = [p for p in (old_base_dir, old_game) if p and "%" not in p]
+    if old_base_dir in old_locations:
+        origin.moves.append((old_base_dir, to_posix(instance_root)))
+        origin.settled = True
+    elif old_game in old_locations and game_path is not None and not same_path_text(old_game, to_posix(game_path)):
+        origin.moves.append((old_game, to_posix(game_path)))
+    ini_texts = _collect_ini_texts(ini)
+    old_paths = old_locations + [p for text in ini_texts for p in find_absolute_paths(text)]
+    ini_texts += old_locations
+    _add_inferred_moves(rules, moves, old_paths, anchors, warnings, origin=origin, texts=ini_texts)
 
-    if old_tool_root and tool_root is not None:
+    if old_tool_root and tool_root is not None and not origin.is_other(old_tool_root):
         # 새 모드팩에 옛 Tools 폴더와 이름이 같은 폴더가 있으면 그쪽으로 옮긴 것으로 본다.
         tool_target = tool_root
         old_name = split_segments(old_tool_root)[-1]
@@ -611,6 +629,8 @@ def _build_plan(
         moves=moves,
         anchors=anchors,
         warnings=warnings,
+        origin=origin,
+        ini_texts=ini_texts,
     )
 
 
@@ -859,17 +879,26 @@ def _plan_external(ini: _Ini, plan: _Plan) -> list[ExternalChange]:
         if found:
             exes.append(found)
 
-    targets = find_config_targets(exes)
+    # 다른 모드팩에 있는 툴의 설정은 그 모드팩의 것이다.
+    targets = find_config_targets([exe for exe in exes if not plan.origin.is_other(to_posix(exe))])
     if not targets:
         return []
 
     # INI는 이미 고쳐졌어도 설정 파일에는 옛 경로가 남아 있을 수 있으므로, 설정 파일 내용으로도 추론한다.
     rules = list(plan.rules)
-    old_paths: list[str] = []
-    for t in targets:
-        old_paths.extend(read_paths(t))
+    texts = [read_text(t) for t in targets]
+    old_paths = [p for text in texts for p in find_absolute_paths(text)]
     # 설정 파일에는 다른 모드팩 경로(예: zEdit의 다른 프로필)가 섞여 있을 수 있어 이름이 같은 이동만 인정한다.
-    _add_inferred_moves(rules, plan.moves, old_paths, plan.anchors, plan.warnings, require_name_match=True)
+    _add_inferred_moves(
+        rules,
+        plan.moves,
+        old_paths,
+        plan.anchors,
+        plan.warnings,
+        require_name_match=True,
+        origin=plan.origin,
+        texts=plan.ini_texts + texts,
+    )
 
     changes: list[ExternalChange] = []
     for t in targets:
@@ -1041,19 +1070,32 @@ def patch_modorganizer_ini(
     if options.dry_run:
         return PatchReport(ok=True, changed=True, summary=summary, diff=diff, **report_fields)
 
-    # INI를 마지막에 쓴다. 툴 설정을 쓰다 실패해도 INI에 옛 위치가 남아 있어, 다시 적용하면 이어서 고칠 수 있다.
+    # INI를 마지막에 쓰고, 툴 설정을 하나라도 못 쓰면 이미 쓴 것도 되돌린다. 일부만 새 위치를 가리키면
+    # 다시 적용할 때 남은 옛 경로가 원본인지 다른 모드팩인지 구분할 수 없다.
     backups: list[Path] = []
     written: list[ExternalChange] = []
+    originals: list[bytes] = []
     write_errors: list[str] = []
     for change in external:
         try:
+            original = change.path.read_bytes()
             bak = write_change(change, backup=options.backup)
         except OSError as e:
             write_errors.append(f"툴 설정 파일을 쓰지 못함: {change.path} ({e})")
             continue
         written.append(change)
+        originals.append(original)
         if bak:
             backups.append(bak)
+    if write_errors:
+        not_restored: list[ExternalChange] = []
+        for change, original in zip(written, originals):
+            try:
+                write_file(change.path, original)
+            except OSError as e:
+                write_errors.append(f"이미 고친 툴 설정 파일을 되돌리지 못함: {change.path} ({e})")
+                not_restored.append(change)
+        written = not_restored
     report_fields["external"] = tuple(written)
 
     def failed(lines: list[str]) -> PatchReport:
@@ -1067,8 +1109,8 @@ def patch_modorganizer_ini(
         report_fields["warnings"] = tuple(warnings) + tuple(write_errors)
         return failed(
             [
-                "툴 설정 파일을 모두 고치지 못해 ModOrganizer.ini는 고치지 않았습니다.",
-                "그 파일을 쓰는 프로그램을 닫고 다시 적용하면 이어서 고칩니다(툴 설정 파일 고치기를 끄면 INI만 고칩니다).",
+                "쓰지 못한 툴 설정 파일이 있어 ModOrganizer.ini와 다른 툴 설정도 고치지 않았습니다.",
+                "그 파일을 쓰는 프로그램을 닫고 다시 적용하면 고칩니다(툴 설정 파일 고치기를 끄면 INI만 고칩니다).",
                 *(f"- warn: {w}" for w in write_errors),
             ]
         )
