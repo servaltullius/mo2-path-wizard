@@ -5,6 +5,8 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -110,13 +112,15 @@ class TestRetryAfterFailure(unittest.TestCase):
                     raise PermissionError(13, "in use", str(path))
                 real(path, data)
 
-            with mock.patch.object(external, "write_file", write):
+            out = StringIO()
+            with mock.patch.object(external, "write_file", write), redirect_stdout(out):
                 report = patch_modorganizer_ini(
                     ini_path=ini, instance_root=None, game_path=None, tool_root=None, options=PatchOptions(backup=False)
                 )
                 self.assertEqual(2, main(["--ini", str(ini), "--no-backup"]))
             self.assertFalse(report.ok)
             self.assertIn("다시 적용하면", report.summary)
+            self.assertIn("다시 적용하면", out.getvalue())
             self.assertEqual([other], [c.path for c in report.external])
             self.assertEqual(before, ini.read_bytes())
 
