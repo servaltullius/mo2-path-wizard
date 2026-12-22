@@ -4,6 +4,8 @@ from tempfile import TemporaryDirectory
 
 from mo2_path_wizard.discovery import discover_from_root
 
+from test_other_packs import _base, _make_pack, _under, _write_ini
+
 
 class TestDiscovery(unittest.TestCase):
     def test_discovers_paths_from_modpack_root(self) -> None:
@@ -59,6 +61,19 @@ class TestDiscovery(unittest.TestCase):
             self.assertEqual(discovered.instance_root, root)
             self.assertEqual(discovered.game_path, game)
             self.assertEqual(discovered.tool_root, internal_tools)
+
+    def test_instance_with_mods_in_another_folder_points_to_that_folder(self) -> None:
+        with TemporaryDirectory() as td:
+            base = _base(td)
+            mods = _make_pack(base / "Mods" / "Inst")
+            home = base / "AppData" / "ModOrganizer" / "Inst"
+            home.mkdir(parents=True)
+            _write_ini(home, _under(mods), game=mods / "Stock Game", base_directory=mods)
+            self.assertEqual(mods, discover_from_root(home, edition="auto").instance_root)
+
+            # 모드 폴더를 옮겨 찾을 수 없으면 INI 폴더를 모드팩으로 넘겨짚지 않는다.
+            mods.rename(base / "Mods" / "Renamed")
+            self.assertIsNone(discover_from_root(home, edition="auto").instance_root)
 
 
 if __name__ == "__main__":

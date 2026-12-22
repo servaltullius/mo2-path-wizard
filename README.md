@@ -21,9 +21,9 @@ MO2(Mod Organizer 2) 모드팩(특히 Stock Game 구성)에서 **깨진 경로/�
 - 적용 후에도 실행 파일이 없는 실행 항목을 알려 줍니다.
 - (옵션) xEdit/DynDOLOD/xLODGen/Pandora 등 일부 툴의 **권장 arguments 템플릿**을 적용
   - 실행 파일 이름(`SSEEdit.exe`, `xEdit64.exe`, `DynDOLODx64.exe` 등)으로 대상을 판정하며, 게임 실행 파일과 zEdit에는 적용하지 않습니다.
-  - 기본은 arguments가 비어 있는 항목에만 적용합니다. 이미 있는 arguments까지 바꾸려면 `--overwrite-args`(GUI: `기존 arguments도 프리셋으로 덮어쓰기`)를 켭니다.
+  - 기본은 arguments가 비어 있는 항목에만 적용합니다. 이미 있는 arguments까지 바꾸려면 `--overwrite-args`(GUI: `이미 있는 실행 인자도 기본값으로 바꾸기`)를 켭니다.
 - 적용 전 `.bak` 백업 + `--dry-run` 미리보기(diff) 지원
-- GUI 미리보기에서 현재 감지된 경로와 `[customExecutables]` 실행 파일 목록 확인
+- GUI의 `자세한 내용`에서 현재 감지된 경로와 `[customExecutables]` 실행 파일 목록 확인
 - Pandora/Nemesis 실행 항목은 현재 INI 상태를 보고 자동 판단
 
 ## 사용법(개발/실행)
@@ -37,8 +37,15 @@ python -m mo2_path_wizard --root "D:\\Modlist"
 python -m mo2_path_wizard.gui
 ```
 
-GUI에서는 모드팩 폴더를 고른 뒤 `자동 감지 + 미리보기`를 바로 누르면 됩니다.
-왼쪽의 `경로만 자동 감지`는 고급 경로 칸을 먼저 채워 보고 싶을 때 쓰는 보조 버튼입니다.
+GUI에서는 두 번만 누르면 됩니다.
+
+1. `폴더 찾기`로 모드팩 폴더를 고릅니다. 바로 검사해서 무엇을 고칠지 보여 줍니다. 이때는 어떤 파일도 바뀌지 않습니다.
+   - `mods`처럼 모드팩 안쪽의 폴더나 모드팩을 담은 윗폴더를 골라도 찾아냅니다. 모드팩이 여러 개면 목록에서 고릅니다.
+   - 모드팩 폴더 안에 exe를 두고 켜면 폴더를 고르지 않아도 바로 검사합니다.
+2. `적용`을 누르고 확인 창에 나온 모드팩과 바뀔 내용을 확인합니다.
+
+적용한 뒤 창을 닫기 전에는 `되돌리기`로 적용 전 파일로 돌아갈 수 있습니다. 창을 닫은 뒤에는 `.bak` 파일로 복원하세요.
+경로를 직접 지정하거나 옵션을 바꾸려면 `세부 설정 열기`를 누르세요. `자세한 내용`에는 `ModOrganizer.ini`에서 바뀌는 줄이 모두 나오고, 툴 설정은 파일마다 바뀌는 수와 앞의 몇 줄이 나옵니다.
 
 ### 누락된 Executables 자동 추가
 
@@ -56,7 +63,7 @@ python -m mo2_path_wizard --root "D:\\Modlist" --auto-add-missing --dry-run
 Pandora/Nemesis는 기본적으로 현재 INI 상태를 보고 자동 판단합니다.
 
 - Pandora가 이미 등록되어 있으면 Nemesis 자동 추가를 제외합니다.
-- Pandora가 이미 등록되어 있으면 `arguments 프리셋 적용`이 켜져 있어도 Pandora arguments를 다시 만들지 않습니다.
+- Pandora가 이미 등록되어 있으면 권장 arguments 적용(GUI: `빈 실행 인자 채우기`)이 켜져 있어도 Pandora arguments를 다시 만들지 않습니다.
 - Nemesis가 이미 등록되어 있으면 Pandora 자동 추가를 제외합니다.
 
 특수한 구성에서 자동 판단을 끄려면:

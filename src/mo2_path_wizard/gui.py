@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from mo2_path_wizard import __version__
-from mo2_path_wizard.discovery import discover_from_root
+from mo2_path_wizard.advice import Advice, change_lines, describe_applied, describe_check, describe_search
+from mo2_path_wizard.discovery import DiscoveredPaths, discover_from_root
 from mo2_path_wizard.external import describe_changes
+from mo2_path_wizard.fileio import WrittenFile, undo
 from mo2_path_wizard.mo2proc import Mo2Status, check_mo2_status
+from mo2_path_wizard.packs import PackSearch, find_pack, pack_above, pack_of
 from mo2_path_wizard.patcher import (
     CustomExecutableEntry,
     PatchOptions,
     PatchReport,
+    PlanChangedError,
     inspect_custom_executables,
     patch_modorganizer_ini,
 )
@@ -34,10 +40,36 @@ class _PreviewContext:
     missing_indices: frozenset[int] = frozenset()
 
 
+@dataclass(frozen=True)
+class _Check:
+    """마지막 검사. 적용할 때 입력이 그대로면 이 결과를 보여 주고 확인받는다."""
+
+    inputs: dict
+    context: _PreviewContext
+    report: PatchReport
+
+
 class _Mo2RunningError(RuntimeError):
     """같은 모드팩의 MO2가 실행 중이라 적용을 멈췄다."""
 
 
+class _PackNotChosenError(RuntimeError):
+    """고른 폴더에서 모드팩을 하나로 정하지 못했다."""
+
+    def __init__(self, search: PackSearch) -> None:
+        super().__init__(search.problem)
+        self.search = search
+
+
+_WELCOME = Advice(
+    "plain",
+    "모드팩 폴더를 골라 주세요",
+    ("ModOrganizer.exe가 있는 폴더를 고르면 바로 검사합니다.", "검사만으로는 어떤 파일도 바뀌지 않습니다."),
+)
+_NOT_CHECKED = Advice("plain", "아직 검사하지 않았습니다", ("'검사'를 누르거나 폴더 칸에서 Enter 키를 누르세요.",))
+_CHECKING = Advice("plain", "검사하는 중입니다", ("파일은 바꾸지 않습니다.",))
+_WRITING = Advice("plain", "고치는 중입니다", ("끝날 때까지 창이 닫히지 않습니다.",))
+_TONE_COLORS = {"plain": "#111827", "fix": "#1D4ED8", "good": "#15803D", "attention": "#B45309", "bad": "#B91C1C"}
 _PREVIEW_HEADING = "[적용 예정 요약]"
 _RESULT_HEADING = "[실행 결과]"
 _ORIGINAL_LABEL = "원래 폴더"
@@ -76,7 +108,7 @@ def _format_behavior_engine_detection(context: _PreviewContext) -> str:
     elif has_nemesis:
         lines.append("- Nemesis 등록됨: Pandora 자동 추가를 자동으로 제외합니다.")
     else:
-        lines.append("- 등록된 Pandora/Nemesis가 없어 누락 Executables 자동 추가 옵션을 그대로 따릅니다.")
+        lines.append("- 등록된 Pandora/Nemesis가 없어 '실행 목록에 없는 툴 추가' 옵션을 그대로 따릅니다.")
     return "\n".join(lines)
 
 
@@ -129,19 +161,7 @@ def _format_run_output(
     discovery_warnings: tuple[str, ...],
     report: PatchReport,
 ) -> str:
-    parts: list[str] = []
-
-    if dry_run:
-        parts.append(
-            "\n".join(
-                [
-                    "이 화면은 전체 INI 파일 원문이 아니라 현재 상태 요약과 변경될 diff를 보여줍니다.",
-                    "변경되지 않는 원본 줄은 diff 영역에서 생략될 수 있습니다.",
-                    "",
-                    _format_preview_context(context),
-                ]
-            )
-        )
+    parts: list[str] = [_format_preview_context(context)] if dry_run else []
 
     if discovery_warnings:
         parts.append("[자동감지 경고]\n" + "\n".join(f"[warn] {w}" for w in discovery_warnings))
@@ -169,7 +189,7 @@ def _format_run_output(
         parts.append(
             "[확인 필요] 이 모드팩이 원래 있던 폴더인가요?\n"
             "아래 폴더를 가리키는 경로는 다른 모드팩일 수 있어 그대로 두었습니다.\n"
-            f"이 중에 복사하거나 옮기기 전의 폴더가 있으면 왼쪽 '{_ORIGINAL_LABEL}'에서 고르세요. 없으면 그대로 두면 됩니다.\n"
+            f"이 중에 복사하거나 옮기기 전의 폴더가 있으면 위의 '{_ORIGINAL_LABEL}'에서 고르세요. 없으면 그대로 두면 됩니다.\n"
             + "\n".join(f"[warn] {_display_ini_value(folder)}" for folder in report.original_candidates)
         )
 
@@ -201,7 +221,6 @@ class _App(tk.Tk):
         self.game_path = tk.StringVar()
         self.tool_root = tk.StringVar()
         self.original_root = tk.StringVar(value=_NO_ORIGINAL)
-        # 자동 감지로 채운 값. 다른 모드팩을 고르면 지워야 이전 모드팩에 적용하지 않는다.
 
         self.apply_arg_presets = tk.BooleanVar(value=False)
         self.external_configs = tk.BooleanVar(value=True)
@@ -216,13 +235,33 @@ class _App(tk.Tk):
         self.edition = tk.StringVar(value="auto")
         self.args_json = tk.StringVar()
 
-        self.show_advanced = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="준비됨")
-        self._busy = False
+        self.advice = _WELCOME  # 화면의 '검사 결과'에 보이는 것
+        self._job = 0  # 가장 최근에 시작한 작업. 그 전에 시작한 작업의 결과는 버린다
+        self._checking = False
+        self._writing = False
+        self._last_check: _Check | None = None
+        self._filling = False  # 찾은 경로를 칸에 채우는 중. 사용자가 바꾼 것으로 보지 않는다
+        self._applied: list[tuple[WrittenFile, ...]] = []  # 적용할 때마다 바꾼 파일. 마지막 것부터 되돌린다
 
         self._configure_style()
         self._build()
-        self.pack_root.trace_add("write", lambda *_: self._on_pack_changed())
+        self._show_advice(_WELCOME)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.pack_root.trace_add("write", lambda *_: self._on_target_changed(self.ini_path))
+        self.ini_path.trace_add("write", lambda *_: self._on_target_changed())
+        for option in (
+            self.apply_arg_presets,
+            self.external_configs,
+            self.overwrite_existing_args,
+            self.auto_add_missing,
+            self.behavior_engine_auto_detect,
+            self.skip_pandora,
+            self.skip_nemesis,
+            self.lang,
+            self.edition,
+        ):
+            option.trace_add("write", lambda *_: self._on_option_changed())
 
     def _pick_font_family(self, *candidates: str) -> str:
         families = {f.lower() for f in tkfont.families(self)}
@@ -252,7 +291,9 @@ class _App(tk.Tk):
         font_ui = self._pick_font_family("Segoe UI", "Inter", "Helvetica", "Arial")
         font_mono = self._pick_font_family("Cascadia Mono", "Consolas", "Menlo", "Courier New")
 
-        self.option_add("*Font", (font_ui, 10))
+        # option_add("*Font")는 ttk 스타일의 글꼴보다 우선해서 제목도 본문 크기가 된다. 기본 글꼴 자체를 바꾼다.
+        for name in ("TkDefaultFont", "TkTextFont"):
+            tkfont.nametofont(name, root=self).configure(family=font_ui, size=10)
         self.option_add("*Text.font", (font_mono, 10))
 
         style = ttk.Style(self)
@@ -267,21 +308,14 @@ class _App(tk.Tk):
         style.configure("TLabel", background=palette["bg"], foreground=palette["text"])
         style.configure("Card.TLabel", background=palette["panel"], foreground=palette["text"])
         style.configure("Hint.TLabel", background=palette["panel"], foreground=palette["muted"], font=(font_ui, 9))
-        style.configure("Header.TLabel", background=palette["bg"], foreground=palette["text"], font=(font_ui, 18, "bold"))
-        style.configure("PanelTitle.TLabel", background=palette["bg"], foreground=palette["text"], font=(font_ui, 14, "bold"))
-        style.configure("Subheader.TLabel", background=palette["bg"], foreground=palette["muted"], font=(font_ui, 10))
+        style.configure("PanelTitle.TLabel", background=palette["bg"], foreground=palette["text"], font=(font_ui, 10, "bold"))
+        style.configure("Headline.TLabel", background=palette["panel"], font=(font_ui, 14, "bold"))
+        style.configure("Note.TLabel", background=palette["panel"], foreground=_TONE_COLORS["attention"])
         style.configure("Status.TLabel", background=palette["panel_alt"], foreground=palette["muted"], font=(font_ui, 10))
 
         style.configure("Hero.TFrame", background=palette["hero"])
-        style.configure("HeroTitle.TLabel", background=palette["hero"], foreground="#FFFFFF", font=(font_ui, 20, "bold"))
+        style.configure("HeroTitle.TLabel", background=palette["hero"], foreground="#FFFFFF", font=(font_ui, 15, "bold"))
         style.configure("HeroSub.TLabel", background=palette["hero"], foreground=palette["hero_sub"], font=(font_ui, 10))
-        style.configure(
-            "HeroBadge.TLabel",
-            background=palette["accent_dark"],
-            foreground="#FFFFFF",
-            font=(font_ui, 9, "bold"),
-            padding=(12, 6),
-        )
 
         style.configure("Card.TLabelframe", background=palette["panel"], bordercolor=palette["line"], padding=(14, 12))
         style.configure(
@@ -313,73 +347,118 @@ class _App(tk.Tk):
         root.grid(row=0, column=0, sticky="nsew")
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
-
-        root.columnconfigure(0, weight=0, minsize=430)
         root.columnconfigure(1, weight=1)
         root.rowconfigure(1, weight=1)
 
-        controls_side = ttk.Frame(root, style="App.TFrame")
-        controls_side.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
-        controls_side.columnconfigure(0, weight=1)
-        controls_side.rowconfigure(0, weight=1)
-        # 설정 카드들은 스크롤 영역에 넣고, 미리보기/적용 버튼은 그 아래에 고정한다.
-        # (창이 작거나 고급 경로를 펼쳐도 실행 버튼이 화면 밖으로 밀려나지 않도록)
-        controls = self._build_scroll_area(controls_side)
-
-        output_side = ttk.Frame(root, style="App.TFrame")
-        output_side.grid(row=1, column=1, sticky="nsew")
-        output_side.columnconfigure(0, weight=1)
-        output_side.rowconfigure(1, weight=1)
-
-        hero = ttk.Frame(root, style="Hero.TFrame", padding=(18, 14))
-        hero.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 16))
-        hero.columnconfigure(0, weight=1)
+        hero = ttk.Frame(root, style="Hero.TFrame", padding=(18, 12))
+        hero.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
         ttk.Label(hero, text="MO2 Path Wizard", style="HeroTitle.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
-            hero,
-            text="ModOrganizer.ini 경로와 실행 파일 설정을 안전하게 점검하고 적용합니다.",
-            style="HeroSub.TLabel",
+            hero, text="모드팩을 옮기거나 복사한 뒤 깨진 MO2 경로를 찾아 고칩니다.", style="HeroSub.TLabel"
         ).grid(row=1, column=0, sticky="w", pady=(3, 0))
-        ttk.Label(hero, text="MO2 종료 권장", style="HeroBadge.TLabel").grid(row=0, column=1, rowspan=2, sticky="e")
 
-        modpack = ttk.Labelframe(controls, text="모드팩", style="Card.TLabelframe")
-        modpack.grid(row=0, column=0, sticky="ew")
-        modpack.columnconfigure(0, weight=1)
+        # 설정은 필요한 사람만 펼친다. 창이 작으면 이 안에서 스크롤된다.
+        self.settings_side = ttk.Frame(root, style="App.TFrame")
+        self.settings_side.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        self.settings_side.columnconfigure(0, weight=1)
+        self.settings_side.rowconfigure(0, weight=1)
+        settings, self._settings_canvas = self._build_scroll_area(self.settings_side, "App.TFrame", self._palette["bg"])
+        self._build_settings(settings)
+        self.settings_side.grid_remove()
 
-        self._path_row(modpack, "모드팩 폴더", self.pack_root, kind="dir", row=0)
-        modpack_footer = ttk.Frame(modpack, style="Card.TFrame")
-        modpack_footer.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        modpack_footer.columnconfigure(0, weight=1)
-        self.modpack_hint = ttk.Label(
-            modpack_footer,
-            text="폴더 선택 후 바로 미리보기를 누르면 자동 감지까지 함께 실행됩니다.",
-            style="Hint.TLabel",
+        main = ttk.Frame(root, style="App.TFrame")
+        main.grid(row=1, column=1, sticky="nsew")
+        main.columnconfigure(0, weight=1)
+        # 창이 작으면 자세한 내용이 먼저 줄고, 그래도 모자라면 검사 결과의 글이 스크롤된다. 버튼은 늘 보인다.
+        main.rowconfigure(1, weight=1)
+        main.rowconfigure(3, weight=1000)
+        self._build_pack_card(main)
+        self._build_result_card(main)
+        self._build_details(main)
+
+        status_bar = ttk.Frame(root, style="Status.TFrame", padding=(12, 8))
+        status_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        ttk.Label(status_bar, textvariable=self.status, style="Status.TLabel").pack(side="left")
+        self.progress = ttk.Progressbar(status_bar, mode="indeterminate", length=120)
+
+    def _build_pack_card(self, parent: ttk.Frame) -> None:
+        card = ttk.Labelframe(parent, text="1. 모드팩 폴더", style="Card.TLabelframe")
+        card.grid(row=0, column=0, sticky="ew")
+        card.columnconfigure(0, weight=1)
+
+        row = ttk.Frame(card, style="Card.TFrame")
+        row.grid(row=0, column=0, sticky="ew")
+        row.columnconfigure(0, weight=1)
+        self.pack_entry = ttk.Entry(row, textvariable=self.pack_root, style="Path.TEntry")
+        self.pack_entry.grid(row=0, column=0, sticky="ew")
+        self.pack_entry.bind("<Return>", lambda _event: self._check())
+        self.btn_browse_pack = ttk.Button(row, text="폴더 찾기", style="Primary.TButton", command=self._browse_pack)
+        self.btn_browse_pack.grid(row=0, column=1, padx=(8, 0))
+        self.btn_check = ttk.Button(row, text="검사", style="Secondary.TButton", command=self._check)
+        self.btn_check.grid(row=0, column=2, padx=(8, 0))
+
+        # 아래 두 줄은 사용자가 골라야 할 때만 보인다.
+        self.pack_row, self.pack_choice = self._choice_row(
+            card, 1, "모드팩 고르기", "고른 폴더 안에 모드팩이 여러 개 있습니다. 고치려는 모드팩을 고르세요."
         )
-        self.modpack_hint.grid(row=0, column=0, sticky="w")
-        self.btn_auto_detect = ttk.Button(
-            modpack_footer, text="경로만 자동 감지", style="Secondary.TButton", command=self._auto_detect
+        self.pack_choice.bind("<<ComboboxSelected>>", lambda _event: self.open_pack(self.pack_choice.get()))
+        self.original_row, self.original_choice = self._choice_row(
+            card, 2, _ORIGINAL_LABEL, "복사하거나 옮기기 전의 폴더가 있으면 고르세요. 그 폴더의 경로도 새 위치로 고칩니다."
         )
-        self.btn_auto_detect.grid(row=0, column=1, sticky="e", padx=(12, 0))
+        self.original_choice.configure(textvariable=self.original_root)
+        self.original_choice.bind("<<ComboboxSelected>>", lambda _event: self._check())
 
-        # 원본인지 다른 모드팩인지 자동으로 구분하지 못했을 때만 보인다.
-        self.original_row = ttk.Frame(modpack, style="Card.TFrame")
-        self.original_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        self.original_row.columnconfigure(1, weight=1)
-        ttk.Label(self.original_row, text=_ORIGINAL_LABEL, style="Card.TLabel", width=15).grid(
-            row=0, column=0, sticky="w", padx=(0, 8)
-        )
-        self.original_choice = ttk.Combobox(self.original_row, textvariable=self.original_root, state="readonly")
-        self.original_choice.grid(row=0, column=1, sticky="ew")
-        self.original_choice.bind("<<ComboboxSelected>>", lambda _event: self._preview())
-        ttk.Label(
-            self.original_row,
-            text="복사하거나 옮기기 전의 폴더가 있으면 고르세요. 그 폴더의 경로도 새 위치로 고칩니다.",
-            style="Hint.TLabel",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.original_row.grid_remove()
+    def _choice_row(self, parent: ttk.Frame, row: int, label: str, hint: str) -> tuple[ttk.Frame, ttk.Combobox]:
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        frame.grid(row=row, column=0, sticky="ew", pady=(10, 0))
+        frame.columnconfigure(1, weight=1)
+        ttk.Label(frame, text=label, style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        choice = ttk.Combobox(frame, state="readonly")
+        choice.grid(row=0, column=1, sticky="ew")
+        note = ttk.Label(frame, text=hint, style="Hint.TLabel", justify="left")
+        note.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        frame.bind("<Configure>", lambda event: note.configure(wraplength=max(200, event.width)))
+        frame.grid_remove()
+        return frame, choice
 
+    def _build_result_card(self, parent: ttk.Frame) -> None:
+        card = ttk.Labelframe(parent, text="2. 검사 결과", style="Card.TLabelframe")
+        card.grid(row=1, column=0, sticky="new", pady=(12, 0))
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(1, weight=1)
+
+        self.headline = ttk.Label(card, style="Headline.TLabel")
+        self.headline.grid(row=0, column=0, sticky="w")
+        body = ttk.Frame(card, style="Card.TFrame")
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        text, self._advice_canvas = self._build_scroll_area(body, "Card.TFrame", self._palette["panel"])
+        self.advice_lines = ttk.Label(text, style="Card.TLabel", justify="left")
+        self.advice_lines.grid(row=0, column=0, sticky="ew", pady=(6, 0))
+        self.advice_notes = ttk.Label(text, style="Note.TLabel", justify="left")
+        self.advice_notes.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+
+        def wrap(event: tk.Event) -> None:
+            for label in (self.advice_lines, self.advice_notes):
+                label.configure(wraplength=max(200, event.width - 8))
+
+        self._advice_canvas.bind("<Configure>", wrap, add="+")
+        card.bind("<Configure>", lambda event: self.headline.configure(wraplength=max(200, event.width - 40)))
+
+        actions = ttk.Frame(card, style="Card.TFrame")
+        actions.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        actions.columnconfigure(2, weight=1)
+        self.btn_apply = ttk.Button(actions, text="적용", style="Primary.TButton", command=self._apply)
+        self.btn_apply.grid(row=0, column=0, sticky="w")
+        self.btn_undo = ttk.Button(actions, text="되돌리기", style="Secondary.TButton", command=self._undo_apply)
+        self.btn_undo.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.btn_settings = ttk.Button(actions, text="세부 설정 열기", style="Ghost.TButton", command=self._toggle_settings)
+        self.btn_settings.grid(row=0, column=3, sticky="e")
+
+    def _build_settings(self, controls: ttk.Frame) -> None:
         options = ttk.Labelframe(controls, text="실행 옵션", style="Card.TLabelframe")
-        options.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        options.grid(row=0, column=0, sticky="ew")
         options.columnconfigure(0, weight=1)
 
         option_grid = ttk.Frame(options, style="Card.TFrame")
@@ -387,14 +466,14 @@ class _App(tk.Tk):
         option_grid.columnconfigure(0, weight=1)
         option_grid.columnconfigure(1, weight=1)
         ttk.Checkbutton(
-            option_grid, text="누락 Executables 자동 추가", variable=self.auto_add_missing, style="Card.TCheckbutton"
+            option_grid, text="실행 목록에 없는 툴 추가", variable=self.auto_add_missing, style="Card.TCheckbutton"
         ).grid(row=0, column=0, sticky="w", pady=3)
         ttk.Checkbutton(
-            option_grid, text="arguments 프리셋 적용", variable=self.apply_arg_presets, style="Card.TCheckbutton"
+            option_grid, text="빈 실행 인자 채우기", variable=self.apply_arg_presets, style="Card.TCheckbutton"
         ).grid(row=0, column=1, sticky="w", pady=3, padx=(12, 0))
         ttk.Checkbutton(
             option_grid,
-            text="Pandora/Nemesis 자동 판단",
+            text="쓰는 Pandora/Nemesis에 맞추기",
             variable=self.behavior_engine_auto_detect,
             style="Card.TCheckbutton",
         ).grid(row=1, column=0, sticky="w", pady=3)
@@ -403,19 +482,19 @@ class _App(tk.Tk):
         ).grid(row=1, column=1, sticky="w", pady=3, padx=(12, 0))
         ttk.Checkbutton(
             option_grid,
-            text="Pandora 강제 제외",
+            text="Pandora 추가하지 않기",
             variable=self.skip_pandora,
             style="Card.TCheckbutton",
         ).grid(row=2, column=0, sticky="w", pady=3)
         ttk.Checkbutton(
             option_grid,
-            text="Nemesis 강제 제외",
+            text="Nemesis 추가하지 않기",
             variable=self.skip_nemesis,
             style="Card.TCheckbutton",
         ).grid(row=2, column=1, sticky="w", pady=3, padx=(12, 0))
         ttk.Checkbutton(
             option_grid,
-            text="기존 arguments도 프리셋으로 덮어쓰기",
+            text="이미 있는 실행 인자도 기본값으로 바꾸기",
             variable=self.overwrite_existing_args,
             style="Card.TCheckbutton",
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=3)
@@ -437,52 +516,35 @@ class _App(tk.Tk):
             side="left", padx=(6, 0)
         )
 
-        advanced_toggle = ttk.Frame(controls, style="App.TFrame")
-        advanced_toggle.grid(row=2, column=0, sticky="ew", pady=(12, 0))
-        ttk.Checkbutton(
-            advanced_toggle, text="고급 경로 옵션 표시", variable=self.show_advanced, command=self._toggle_advanced
-        ).pack(side="left")
+        advanced = ttk.Labelframe(controls, text="경로 직접 지정(비워 두면 자동으로 찾습니다)", style="Card.TLabelframe")
+        advanced.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        advanced.columnconfigure(0, weight=1)
+        self._path_row(advanced, "ModOrganizer.ini", self.ini_path, kind="ini", row=0)
+        self._path_row(advanced, "인스턴스 루트", self.instance_root, kind="dir", row=1)
+        self._path_row(advanced, "Stock Game 경로", self.game_path, kind="dir", row=2)
+        self._path_row(advanced, "tools/Tool 경로", self.tool_root, kind="dir", row=3)
+        self._path_row(advanced, "args JSON(옵션)", self.args_json, kind="json", row=4)
 
-        self.advanced_frame = ttk.Labelframe(controls, text="고급 경로", style="Card.TLabelframe")
-        self.advanced_frame.columnconfigure(0, weight=1)
-        self._path_row(self.advanced_frame, "ModOrganizer.ini", self.ini_path, kind="ini", row=0)
-        self._path_row(self.advanced_frame, "인스턴스 루트", self.instance_root, kind="dir", row=1)
-        self._path_row(self.advanced_frame, "Stock Game 경로", self.game_path, kind="dir", row=2)
-        self._path_row(self.advanced_frame, "tools/Tool 경로", self.tool_root, kind="dir", row=3)
-        self._path_row(self.advanced_frame, "args JSON(옵션)", self.args_json, kind="json", row=4)
-        self.advanced_frame.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        self.advanced_frame.grid_remove()
-
-        actions = ttk.Frame(controls_side, style="App.TFrame")
-        actions.grid(row=1, column=0, sticky="ew", pady=(14, 0))
-        actions.columnconfigure(0, weight=1)
-        actions.columnconfigure(1, weight=1)
-        self.btn_preview = ttk.Button(actions, text="자동 감지 + 미리보기", style="Secondary.TButton", command=self._preview)
-        self.btn_preview.grid(row=0, column=0, sticky="ew")
-        self.btn_apply = ttk.Button(actions, text="적용", style="Primary.TButton", command=self._apply)
-        self.btn_apply.grid(row=0, column=1, sticky="ew", padx=(10, 0))
-
-        status_bar = ttk.Frame(root, style="Status.TFrame", padding=(12, 8))
-        status_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
-        ttk.Label(status_bar, textvariable=self.status, style="Status.TLabel").pack(side="left")
-        self.progress = ttk.Progressbar(status_bar, mode="indeterminate", length=120)
-        self.progress.pack(side="right")
-
-        out_header = ttk.Frame(output_side, style="App.TFrame")
-        out_header.grid(row=0, column=0, sticky="ew")
+    def _build_details(self, parent: ttk.Frame) -> None:
+        self.details = ttk.Frame(parent, style="App.TFrame")  # 보여 줄 내용이 있을 때만 보인다
+        self.details.grid(row=3, column=0, sticky="nsew", pady=(12, 0))
+        self.details.columnconfigure(0, weight=1)
+        self.details.rowconfigure(1, weight=1)
+        header = ttk.Frame(self.details, style="App.TFrame")
+        header.grid(row=0, column=0, sticky="ew")
         # 폭이 모자라면 나중에 pack한 위젯부터 잘리므로, 버튼을 먼저 놓고 제목을 마지막에 놓는다.
-        ttk.Button(out_header, text="복사", style="Ghost.TButton", command=self._copy_output).pack(side="right")
-        ttk.Button(out_header, text="지우기", style="Ghost.TButton", command=self._clear_output).pack(side="right", padx=(0, 8))
-        ttk.Label(out_header, text="현재 상태 및 변경 미리보기", style="PanelTitle.TLabel").pack(side="left")
+        ttk.Button(header, text="복사", style="Ghost.TButton", command=self._copy_output).pack(side="right")
+        ttk.Label(header, text="자세한 내용", style="PanelTitle.TLabel").pack(side="left")
 
-        out = ttk.Frame(output_side, style="Output.TFrame", padding=1)
-        out.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        out = ttk.Frame(self.details, style="Output.TFrame", padding=1)
+        out.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
         out.columnconfigure(0, weight=1)
         out.rowconfigure(0, weight=1)
 
         self.output = tk.Text(
             out,
             wrap="none",
+            height=6,  # 창이 작을 때 줄어들 수 있는 크기. 남는 자리는 모두 채운다
             highlightthickness=0,
             borderwidth=0,
             padx=12,
@@ -505,8 +567,7 @@ class _App(tk.Tk):
         self.output.tag_configure("diff_hunk", foreground="#93C5FD")
         self.output.tag_configure("diff_file", foreground="#CBD5E1")
         self.output.tag_configure("warn", foreground="#FBBF24")
-
-        self.output.configure(state="disabled")
+        self._set_output("")
 
     def _path_row(self, parent: ttk.Frame, label: str, var: tk.StringVar, *, kind: str, row: int) -> None:
         r = ttk.Frame(parent, style="Card.TFrame")
@@ -514,31 +575,33 @@ class _App(tk.Tk):
         r.columnconfigure(1, weight=1)
 
         ttk.Label(r, text=label, style="Card.TLabel", width=15).grid(row=0, column=0, sticky="w", padx=(0, 8))
-        ttk.Entry(r, textvariable=var, style="Path.TEntry").grid(row=0, column=1, sticky="ew")
+        entry = ttk.Entry(r, textvariable=var, style="Path.TEntry")
+        entry.grid(row=0, column=1, sticky="ew")
+        entry.bind("<Return>", lambda _event: self._check())
         ttk.Button(r, text="찾기", style="Browse.TButton", command=lambda: self._browse(var, kind)).grid(
             row=0, column=2, sticky="e", padx=(8, 0)
         )
 
-    def _build_scroll_area(self, parent: ttk.Frame) -> ttk.Frame:
-        """세로 스크롤되는 영역을 만들고 그 안쪽 프레임을 돌려준다. 내용이 넘칠 때만 스크롤바를 보인다."""
-        area = ttk.Frame(parent, style="App.TFrame")
+    def _build_scroll_area(self, parent: ttk.Frame, style: str, background: str) -> tuple[ttk.Frame, tk.Canvas]:
+        """세로 스크롤되는 영역을 만들고 (안쪽 프레임, 캔버스)를 돌려준다. 내용이 넘칠 때만 스크롤바를 보인다."""
+        area = ttk.Frame(parent, style=style)
         area.grid(row=0, column=0, sticky="nsew")
         area.columnconfigure(0, weight=1)
         area.rowconfigure(0, weight=1)
 
-        canvas = tk.Canvas(area, highlightthickness=0, borderwidth=0, background=self._palette["bg"])
+        canvas = tk.Canvas(area, highlightthickness=0, borderwidth=0, background=background)
         canvas.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(area, orient="vertical", command=canvas.yview)
         scrollbar.grid(row=0, column=1, sticky="ns", padx=(6, 0))
         canvas.configure(yscrollcommand=scrollbar.set)
 
-        inner = ttk.Frame(canvas, style="App.TFrame")
+        inner = ttk.Frame(canvas, style=style)
         inner.columnconfigure(0, weight=1)
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
 
         def sync(_event=None) -> None:
             canvas.configure(scrollregion=(0, 0, inner.winfo_reqwidth(), inner.winfo_reqheight()))
-            canvas.configure(width=inner.winfo_reqwidth())
+            canvas.configure(width=inner.winfo_reqwidth(), height=inner.winfo_reqheight())
             canvas.itemconfigure(window, width=max(canvas.winfo_width(), inner.winfo_reqwidth()))
             if inner.winfo_reqheight() > canvas.winfo_height() > 1:
                 scrollbar.grid()
@@ -556,7 +619,7 @@ class _App(tk.Tk):
             canvas.yview_scroll(step * 3, "units")
             return "break"
 
-        # 마우스가 설정 영역 위에 있을 때만 휠로 스크롤한다(오른쪽 출력 창 스크롤과 겹치지 않게).
+        # 마우스가 이 영역 위에 있을 때만 휠로 스크롤한다(다른 영역의 스크롤과 겹치지 않게).
         def bind_wheel(_event=None) -> None:
             for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 canvas.bind_all(seq, on_wheel)
@@ -568,94 +631,81 @@ class _App(tk.Tk):
         area.bind("<Enter>", bind_wheel)
         area.bind("<Leave>", unbind_wheel)
 
-        self._controls_canvas = canvas
-        self._controls_sync = sync
-        return inner
+        return inner, canvas
 
-    def _toggle_advanced(self) -> None:
-        if bool(self.show_advanced.get()):
-            self.advanced_frame.grid()
-            # 펼친 고급 경로가 보이도록 아래로 스크롤
-            self.update_idletasks()
-            self._controls_sync()
-            self._controls_canvas.yview_moveto(1.0)
+    def _toggle_settings(self) -> None:
+        opened = bool(self.settings_side.winfo_manager())
+        if opened:
+            self.settings_side.grid_remove()
         else:
-            self.advanced_frame.grid_remove()
-            self.update_idletasks()
-            self._controls_sync()
+            self.settings_side.grid()
+        self.btn_settings.configure(text="세부 설정 열기" if opened else "세부 설정 닫기")
 
-    def _set_busy(self, busy: bool, message: str | None = None) -> None:
-        self._busy = busy
-        if message is not None:
-            self.status.set(message)
+    # -- 화면 상태 ---------------------------------------------------------
 
-        state = "disabled" if busy else "normal"
-        for w in (self.btn_auto_detect, self.btn_preview, self.btn_apply):
-            try:
-                w.configure(state=state)
-            except Exception:
-                pass
-        self.original_choice.configure(state="disabled" if busy else "readonly")
+    def _show_advice(self, advice: Advice) -> None:
+        self.advice = advice
+        self.headline.configure(text=advice.headline, foreground=_TONE_COLORS[advice.tone])
+        for label, items in ((self.advice_lines, advice.lines), (self.advice_notes, advice.notes)):
+            label.configure(text="\n".join(f"• {item}" for item in items))
+            if items:
+                label.grid()
+            else:
+                label.grid_remove()
+        self._refresh_buttons()
 
+    def _refresh_buttons(self) -> None:
+        busy = self._checking or self._writing
+        found = self._last_check.report if self._last_check else None
+        can_apply = found is not None and found.ok and found.changed and not found.unwritable
+        self.btn_apply.configure(state="normal" if can_apply and not busy else "disabled")
+        # 지금 누를 버튼 하나만 강조한다.
+        self.btn_browse_pack.configure(style="Secondary.TButton" if can_apply else "Primary.TButton")
+        for button in (self.btn_check, self.btn_undo):
+            button.configure(state="disabled" if busy else "normal")
+        # 쓰는 동안에는 대상을 바꾸지 못하게 한다. 검사는 언제든 다른 폴더로 바꿔 다시 할 수 있다.
+        for widget in (self.btn_browse_pack, self.pack_entry):
+            widget.configure(state="disabled" if self._writing else "normal")
+        for choice in (self.pack_choice, self.original_choice):
+            choice.configure(state="disabled" if self._writing else "readonly")
+        if self._applied:
+            self.btn_undo.grid()
+        else:
+            self.btn_undo.grid_remove()
         if busy:
-            try:
-                self.progress.start(10)
-            except Exception:
-                pass
+            self.progress.pack(side="right")
+            self.progress.start(10)
         else:
-            try:
-                self.progress.stop()
-            except Exception:
-                pass
+            self.progress.stop()
+            self.progress.pack_forget()
 
-    def _auto_detect(self) -> None:
-        if self._busy:
+    def _fill(self, values: list[tuple[tk.StringVar, str]]) -> None:
+        self._filling = True
+        try:
+            for var, value in values:
+                var.set(value)
+        finally:
+            self._filling = False
+
+    def _on_target_changed(self, *also_clear: tk.StringVar) -> None:
+        """고칠 대상을 바꾸면 이전 모드팩에서 찾거나 고른 것을 모두 지운다. 남으면 엉뚱한 모드팩을 고치게 된다."""
+        if self._filling:
             return
-
-        root = Path(self.pack_root.get()).expanduser()
-        if not root.is_dir():
-            messagebox.showerror("오류", "모드팩 폴더를 먼저 선택해 주세요.")
-            self.status.set("오류")
-            return
-
-        self._set_busy(True, "자동 감지 중...")
-        edition = self.edition.get().strip() or "auto"
-
-        def worker() -> None:
-            try:
-                discovered = discover_from_root(root, edition=edition)
-            except Exception as e:
-                # except 블록이 끝나면 e가 지워지므로 기본 인자로 묶어 둔다.
-                self.after(0, lambda exc=e: self._on_detect_error(exc))
-                return
-            self.after(0, lambda: self._on_detect_done(discovered))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_pack_changed(self) -> None:
-        """모드팩 폴더가 바뀌면 이전 모드팩의 값을 지운다. 직접 고른 INI가 남으면 엉뚱한 모드팩을 고치게 된다."""
-        for var in (self.ini_path, self.instance_root, self.game_path, self.tool_root):
-            var.set("")
+        self._job += 1  # 이전 대상을 검사하던 결과는 버린다
+        self._checking = False
+        self._last_check = None
+        self._fill([(var, "") for var in (*also_clear, self.instance_root, self.game_path, self.tool_root)])
         self.original_root.set(_NO_ORIGINAL)
         self.original_row.grid_remove()
+        self.pack_row.grid_remove()
+        self._set_output("")
+        self.status.set("준비됨")
+        chosen = self.pack_root.get().strip() or self.ini_path.get().strip()
+        self._show_advice(_NOT_CHECKED if chosen else _WELCOME)
 
-    def _is_current_pack(self, discovered) -> bool:
-        """작업을 시작한 뒤에 다른 모드팩 폴더로 바꾸지 않았는지."""
-        text = self.pack_root.get().strip()
-        if discovered is None:
-            return not text
-        return bool(text) and Path(os.path.abspath(Path(text).expanduser())) == discovered.root
-
-    def _fill_detected(self, paths, *, overwrite: bool) -> None:
-        for name, var in (
-            ("ini_path", self.ini_path),
-            ("instance_root", self.instance_root),
-            ("game_path", self.game_path),
-            ("tool_root", self.tool_root),
-        ):
-            value = getattr(paths, name)
-            if value is not None and (overwrite or not var.get().strip()):
-                var.set(str(value))
+    def _on_option_changed(self) -> None:
+        if self._last_check or self._checking:
+            self._check()
 
     def _show_original_choices(self, candidates: tuple[str, ...]) -> None:
         if self.original_root.get() != _NO_ORIGINAL:
@@ -666,20 +716,18 @@ class _App(tk.Tk):
         else:
             self.original_row.grid_remove()
 
-    def _on_detect_done(self, discovered) -> None:
-        self._set_busy(False)
-        if not self._is_current_pack(discovered):
-            self.status.set("모드팩 폴더가 바뀌었습니다. 다시 감지해 주세요.")
-            return
-        self._fill_detected(discovered, overwrite=True)
+    def _close(self) -> None:
+        if not self._writing:  # 쓰는 도중에 끝나면 일부 파일만 새 경로가 된다
+            self.destroy()
 
-        if discovered.warnings:
-            self._set_output("\n".join(f"[warn] {w}" for w in discovered.warnings) + "\n")
-        self.status.set("자동 감지 완료")
+    def open_pack(self, folder: Path | str) -> None:
+        self.pack_root.set(str(folder))
+        self._check()
 
-    def _on_detect_error(self, exc: Exception) -> None:
-        self._set_busy(False, "오류")
-        messagebox.showerror("오류", str(exc))
+    def _browse_pack(self) -> None:
+        path = filedialog.askdirectory(title="모드팩 폴더 선택")
+        if path:
+            self.open_pack(Path(path))
 
     def _browse(self, var: tk.StringVar, kind: str) -> None:
         if kind == "ini":
@@ -696,9 +744,7 @@ class _App(tk.Tk):
             path = filedialog.askdirectory(title="폴더 선택")
         if path:
             var.set(path)
-
-    def _clear_output(self) -> None:
-        self._set_output("")
+            self._check()
 
     def _tag_for_line(self, line: str) -> str | None:
         if line.startswith("[warn]") or "[warn]" in line or line.startswith("- warn:"):
@@ -720,6 +766,11 @@ class _App(tk.Tk):
         return None
 
     def _set_output(self, text: str) -> None:
+        if text:
+            self.details.grid()
+            self.update_idletasks()  # 크기가 정해져야 아래에서 요약 위치로 스크롤된다
+        else:
+            self.details.grid_remove()
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         for line in text.splitlines(True):
@@ -757,7 +808,7 @@ class _App(tk.Tk):
             "dry_run": dry_run,
             "force": force,
             "external_configs": bool(self.external_configs.get()),
-            "pack_root": opt_path(self.pack_root),
+            "pack": self.pack_root.get().strip(),
             "ini": opt_path(self.ini_path),
             "instance_root": opt_path(self.instance_root),
             "game_path": opt_path(self.game_path),
@@ -776,37 +827,31 @@ class _App(tk.Tk):
         }
 
     @staticmethod
-    def _patch_job(inputs: dict) -> tuple[object | None, _PreviewContext, PatchReport]:
-        root = inputs["pack_root"]
-        discovered = None
-        if root and root.is_dir():
-            discovered = discover_from_root(root, edition=inputs["edition"])
-
+    def _patch_job(
+        inputs: dict, confirmed: PatchReport | None = None
+    ) -> tuple[DiscoveredPaths, _PreviewContext, PatchReport]:
+        # INI를 직접 골랐으면 모드팩도 그 INI로 정한다. 다른 모드팩의 폴더와 섞이면 엉뚱한 경로를 쓴다.
         ini = inputs["ini"]
-        if ini is None and discovered and discovered.ini_path:
-            ini = discovered.ini_path
-        if ini is None or not ini.exists():
-            raise FileNotFoundError("ModOrganizer.ini를 찾지 못했습니다. (모드팩 폴더 또는 ini를 선택해 주세요)")
+        if ini is not None and ini.name.lower() != "modorganizer.ini":
+            raise ValueError(f"MO2의 설정 파일이 아닙니다. ModOrganizer.ini를 골라 주세요: {ini}")
+        if ini is not None and not ini.is_file():
+            raise FileNotFoundError(f"고른 INI 파일이 없습니다: {ini}")
+        if ini is None:
+            search = find_pack(inputs["pack"])
+            if search.ini is None:
+                raise _PackNotChosenError(search)
+            ini = search.ini
+        ini = Path(os.path.abspath(ini))
+        discovered = discover_from_root(pack_of(ini.parent), edition=inputs["edition"], ini_path=ini)
 
         mo2_status = check_mo2_status(ini)
         if not inputs["dry_run"] and mo2_status.same_instance and not inputs["force"]:
             raise _Mo2RunningError("이 모드팩의 MO2가 실행 중입니다.")
 
-        edition = inputs["edition"]
-        if edition == "auto" and discovered is not None:
-            edition = discovered.edition
-
-        instance_root = inputs["instance_root"]
-        if instance_root is None and discovered and discovered.instance_root:
-            instance_root = discovered.instance_root
-
-        game_path = inputs["game_path"]
-        if game_path is None and discovered and discovered.game_path:
-            game_path = discovered.game_path
-
-        tool_root = inputs["tool_root"]
-        if tool_root is None and discovered and discovered.tool_root:
-            tool_root = discovered.tool_root
+        edition = inputs["edition"] if inputs["edition"] != "auto" else discovered.edition
+        instance_root = inputs["instance_root"] or discovered.instance_root
+        game_path = inputs["game_path"] or discovered.game_path
+        tool_root = inputs["tool_root"] or discovered.tool_root
 
         args_overrides: dict[str, str] = {}
         if inputs["args_json"]:
@@ -842,104 +887,216 @@ class _App(tk.Tk):
             args_overrides=args_overrides,
         )
 
+        # 쓴 뒤에 오류가 나면 되돌릴 기록을 잃는다. 읽을 것은 쓰기 전에 모두 읽는다.
+        executables = inspect_custom_executables(ini)
         report = patch_modorganizer_ini(
             ini_path=ini,
             instance_root=instance_root,
             game_path=game_path,
             tool_root=tool_root,
             options=options,
+            confirmed=confirmed,
         )
         context = _PreviewContext(
             ini_path=ini,
             instance_root=instance_root,
             game_path=game_path,
             tool_root=tool_root,
-            executables=inspect_custom_executables(ini) if ini and ini.exists() else (),
+            executables=executables,
             behavior_engine_auto_detect=inputs["behavior_engine_auto_detect"],
             mo2_status=mo2_status,
             missing_indices=frozenset(e.index for e in report.missing_binaries),
         )
         return discovered, context, report
 
-    def _run_async(self, *, dry_run: bool, force: bool = False) -> None:
-        if self._busy:
-            return
+    # -- 검사, 적용, 되돌리기 -------------------------------------------------
 
-        self._set_busy(True, "자동 감지 + 미리보기 중..." if dry_run else "자동 감지 + 적용 중...")
-        inputs = self._snapshot_inputs(dry_run, force)
+    def _in_background(self, work: Callable, done: Callable, failed: Callable[[Exception], None]) -> None:
+        """work를 작업 스레드에서 돌리고 결과를 메인 스레드로 넘긴다. 그 사이 새 작업을 시작했으면 결과를 버린다."""
+        self._job += 1
+        job = self._job
+
+        def deliver(callback: Callable, value: object) -> None:
+            if job == self._job:
+                callback(value)
 
         def worker() -> None:
             try:
-                discovered, context, report = self._patch_job(inputs)
+                result = work()
             except Exception as e:
                 # except 블록이 끝나면 e가 지워지므로 기본 인자로 묶어 둔다.
-                self.after(0, lambda exc=e: self._on_run_error(exc))
+                self.after(0, lambda exc=e: deliver(failed, exc))
                 return
-            self.after(
-                0,
-                lambda: self._on_run_done(
-                    dry_run=dry_run,
-                    discovered=discovered,
-                    context=context,
-                    report=report,
-                ),
-            )
+            self.after(0, lambda: deliver(done, result))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_run_done(self, *, dry_run: bool, discovered, context: _PreviewContext, report: PatchReport) -> None:
-        self._set_busy(False)
+    def _check(self, then: Callable[[], None] | None = None) -> None:
+        """파일을 바꾸지 않고 검사한다. 고칠 것이 있는지 보여 준 뒤 then을 부른다."""
+        if self._writing:
+            return
+        inputs = self._snapshot_inputs(dry_run=True)
+        self._checking = True
+        self._last_check = None
+        self.status.set("검사하는 중...")
+        self._show_advice(_CHECKING)
 
-        # 자동 감지로 채운 경로를 입력 칸에 반영(메인 스레드)
-        if self._is_current_pack(discovered):
-            self._fill_detected(context, overwrite=False)
-            self._show_original_choices(report.original_candidates)
+        def done(result: tuple) -> None:
+            self._on_checked(inputs, *result)
+            if then:
+                then()
 
-        warnings = tuple(getattr(discovered, "warnings", ()) or ())
+        self._in_background(lambda: self._patch_job(inputs), done, self._on_check_failed)
+
+    def _on_checked(
+        self, inputs: dict, discovered: DiscoveredPaths, context: _PreviewContext, report: PatchReport
+    ) -> None:
+        self._checking = False
+        found = {
+            "ini": (self.ini_path, context.ini_path),
+            "instance_root": (self.instance_root, context.instance_root),
+            "game_path": (self.game_path, context.game_path),
+            "tool_root": (self.tool_root, context.tool_root),
+        }
+        empty = [(var, str(path)) for var, path in found.values() if path is not None and not var.get().strip()]
+        # 모드팩 안쪽이나 바깥쪽 폴더를 골랐으면 실제로 검사한 모드팩을 보여 준다.
+        self._fill([(self.pack_root, str(discovered.root)), *empty])
+        self.pack_row.grid_remove()
+        self._show_original_choices(report.original_candidates)
+        self._last_check = _Check(
+            inputs={
+                **inputs,
+                "pack": self.pack_root.get().strip(),
+                **{name: path for name, (_, path) in found.items()},
+            },
+            context=context,
+            report=report,
+        )
         self._set_output(
             _format_run_output(
-                dry_run=dry_run,
-                context=context,
-                discovery_warnings=warnings,
-                report=report,
+                dry_run=True, context=context, discovery_warnings=discovered.warnings, report=report
             )
         )
+        self.status.set("검사 완료")
+        running = context.mo2_status is not None and context.mo2_status.same_instance
+        self._show_advice(describe_check(report, mo2_running=running))
 
-        if not report.ok:
-            self.status.set("오류")
-            messagebox.showerror("오류", report.summary)
+    def _on_check_failed(self, exc: Exception) -> None:
+        self._checking = False
+        self._set_output("")
+        if isinstance(exc, _PackNotChosenError):
+            self.status.set("폴더 확인 필요")
+            if exc.search.choices:
+                self.pack_choice.configure(values=[str(path) for path in exc.search.choices])
+                self.pack_choice.set("")
+                self.pack_row.grid()
+            self._show_advice(describe_search(exc.search))
             return
-        done = "미리보기 완료" if dry_run else "적용 완료"
-        self.status.set(f"{done} - '{_ORIGINAL_LABEL}' 확인 필요" if report.original_candidates else done)
+        self.status.set("오류")
+        self._show_advice(Advice("bad", "검사하지 못했습니다", (str(exc),)))
 
-    def _on_run_error(self, exc: Exception) -> None:
-        if isinstance(exc, _Mo2RunningError):
-            self._set_busy(False, "MO2 실행 중")
-            proceed = messagebox.askyesno(
-                "MO2 실행 중",
-                "이 모드팩의 MO2가 실행 중입니다.\n"
-                "MO2는 종료할 때 ModOrganizer.ini를 다시 써서 지금 적용한 변경을 덮어씁니다.\n\n"
-                "MO2를 종료한 뒤 다시 적용하는 것을 권장합니다.\n"
+    def _apply(self) -> None:
+        if self._last_check and self._last_check.inputs == self._snapshot_inputs(dry_run=True):
+            self._confirm_apply()
+        else:
+            self._check(then=self._confirm_apply)
+
+    def _confirm_apply(self) -> None:
+        check = self._last_check
+        if check is None or not check.report.ok or not check.report.changed or check.report.unwritable:
+            return  # 방금 다시 검사한 결과가 화면에 나와 있다
+        target = str(check.context.ini_path)
+        changes = "\n".join(f"• {line}" for line in change_lines(check.report))
+        if check_mo2_status(check.context.ini_path).same_instance:
+            if messagebox.askyesno(
+                "MO2가 켜져 있습니다",
+                f"{target}\n\n{changes}\n\n"
+                "MO2는 종료할 때 ModOrganizer.ini를 다시 써서 지금 고친 내용을 덮어씁니다.\n"
+                "'아니요'를 누르고 MO2를 종료한 뒤 다시 적용하는 것을 권장합니다.\n\n"
                 "그래도 지금 적용할까요?",
                 icon="warning",
                 default="no",
-            )
-            if proceed:
-                self._run_async(dry_run=False, force=True)
+            ):
+                self._write(force=True)
             return
-        self._set_busy(False, "오류")
-        messagebox.showerror("오류", str(exc))
+        kept = "고치기 전 파일은 .bak으로 남습니다. " if check.inputs["backup"] else ""
+        if messagebox.askokcancel(
+            "적용할까요?", f"{target}\n\n{changes}\n\n{kept}적용한 뒤 '되돌리기'로 되돌릴 수 있습니다."
+        ):
+            self._write(force=False)
 
-    def _preview(self) -> None:
-        self._run_async(dry_run=True)
+    def _write(self, *, force: bool) -> None:
+        confirmed = self._last_check.report
+        inputs = {**self._last_check.inputs, "dry_run": False, "force": force}
+        self._writing = True
+        self.status.set("고치는 중...")
+        self._show_advice(_WRITING)
+        self._in_background(
+            lambda: self._patch_job(inputs, confirmed), lambda result: self._on_written(*result), self._on_write_failed
+        )
 
-    def _apply(self) -> None:
-        if messagebox.askyesno("확인", "정말 적용할까요? (MO2는 종료한 상태를 권장)"):
-            self._run_async(dry_run=False)
+    def _on_written(self, discovered: DiscoveredPaths, context: _PreviewContext, report: PatchReport) -> None:
+        self._writing = False
+        self._last_check = None  # 파일이 바뀌었으니 다음 적용 전에 다시 검사한다
+        if report.files:
+            self._applied.append(report.files)
+        self._set_output(
+            _format_run_output(
+                dry_run=False, context=context, discovery_warnings=discovered.warnings, report=report
+            )
+        )
+        self.status.set("적용 완료" if report.ok else "적용하지 못함")
+        self._show_advice(describe_applied(report))
+
+    def _on_write_failed(self, exc: Exception) -> None:
+        self._writing = False
+        if isinstance(exc, _Mo2RunningError):  # 확인하는 사이에 MO2를 켰다
+            self._show_advice(describe_check(self._last_check.report, mo2_running=True))
+            self._confirm_apply()
+            return
+        if isinstance(exc, PlanChangedError):  # 확인받은 것과 다른 내용은 쓰지 않고 다시 보여 준다
+            self._check(then=self._confirm_apply)
+            return
+        self.status.set("오류")
+        self._show_advice(Advice("bad", "적용하지 못했습니다", (str(exc),)))
+
+    def _undo_apply(self) -> None:
+        files = self._applied[-1]
+        text = f"고친 파일 {len(files)}개를 적용하기 전 내용으로 되돌립니다.\n\n" + "\n".join(f"• {f.path}" for f in files)
+        changed = [f.path.name for f in files if f.changed_since()]
+        if changed:
+            text += (
+                f"\n\n적용한 뒤에 다른 프로그램이 바꾼 파일이 있습니다: {', '.join(changed)}\n"
+                "되돌리면 그 뒤에 바뀐 내용도 사라집니다. 지금 내용은 .bak으로 남겨 둡니다."
+            )
+        if any(f.path.name.lower() == "modorganizer.ini" and check_mo2_status(f.path).same_instance for f in files):
+            text += "\n\nMO2가 켜져 있습니다. MO2를 종료한 뒤 되돌려야 다시 덮어쓰이지 않습니다."
+        if not messagebox.askokcancel("되돌릴까요?", text):
+            return
+        self._last_check = None
+        try:
+            undo(files)
+        except OSError as e:
+            self.status.set("되돌리지 못함")
+            self._show_advice(Advice("bad", "되돌리지 못했습니다", (str(e), "그 파일을 쓰는 프로그램을 닫고 다시 눌러 주세요.")))
+            return
+        self._applied.pop()
+        self._set_output("")
+        self.status.set("되돌리기 완료")
+        self._show_advice(Advice("good", "되돌렸습니다", (f"파일 {len(files)}개가 적용하기 전 내용으로 돌아왔습니다.",)))
+
+
+def _pack_around_exe() -> Path | None:
+    """exe를 모드팩 안에 두고 켰으면 그 모드팩."""
+    found = pack_above(Path(sys.executable).parent) if getattr(sys, "frozen", False) else None
+    return found[0] if found else None
 
 
 def main() -> None:
     app = _App()
+    pack = _pack_around_exe()
+    if pack is not None:
+        app.after(0, lambda: app.open_pack(pack))
     app.mainloop()
 
 

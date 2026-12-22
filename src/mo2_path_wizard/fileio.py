@@ -6,6 +6,8 @@ import itertools
 import os
 import shutil
 import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -65,3 +67,47 @@ def write_backup(path: Path, data: bytes) -> Path:
             pass
         raise
     return backup
+
+
+@dataclass(frozen=True)
+class WrittenFile:
+    """적용하면서 바꾼 파일. 되돌릴 때 쓴다."""
+
+    path: Path
+    before: bytes
+    after: bytes
+
+    def changed_since(self) -> bool:
+        """적용한 뒤에 다른 프로그램이 바꾸거나 지웠는지."""
+        try:
+            return self.path.read_bytes() != self.after
+        except OSError:
+            return True
+
+
+def undo(files: Iterable[WrittenFile]) -> None:
+    """모두 적용하기 전 내용으로 되돌린다. 적용한 뒤에 바뀐 파일은 지금 내용을 백업해 둔다.
+
+    하나라도 쓰지 못하면 이미 되돌린 것도 원래대로 놓고 OSError를 낸다.
+    """
+    done: list[tuple[Path, bytes | None]] = []  # None이면 되돌리기 전에 없던 파일
+    try:
+        for file in files:
+            current = file.path.read_bytes() if file.path.exists() else None
+            if current is not None and current != file.after:
+                write_backup(file.path, current)
+            write_file(file.path, file.before)
+            done.append((file.path, current))
+    except OSError as e:
+        stuck = []
+        for path, data in done:
+            try:
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write_file(path, data)
+            except OSError:
+                stuck.append(str(path))
+        if stuck:
+            raise OSError(f"{e}. 일부 파일만 되돌아갔습니다: {', '.join(stuck)}") from e
+        raise

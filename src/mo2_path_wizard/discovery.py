@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,7 +71,8 @@ def _depth_under(path: Path, root: Path) -> int:
         return 999
 
 
-def _walk_dirs(root: Path, max_depth: int):
+def walk_dirs(root: Path, max_depth: int, is_other: Callable[[Path], bool] = lambda _folder: False):
+    """max_depth까지의 폴더. is_other인 폴더와 그 아래는 건너뛴다."""
     for dirpath, dirnames, filenames in os.walk(root):
         try:
             rel = Path(dirpath).relative_to(root)
@@ -81,7 +83,7 @@ def _walk_dirs(root: Path, max_depth: int):
             dirnames[:] = []
             continue
         skip = {"mods", "downloads", "overwrite", "cache", "logs", "__pycache__"}
-        dirnames[:] = [d for d in dirnames if d.lower() not in skip]
+        dirnames[:] = [d for d in dirnames if d.lower() not in skip and not is_other(Path(dirpath, d))]
         yield Path(dirpath), dirnames, filenames
 
 
@@ -117,6 +119,13 @@ def _parse_ini_hints(ini_path: Path) -> tuple[str | None, str | None, list[str],
     return base_directory, game_path_str, binaries, game_name
 
 
+def base_directory(ini_path: Path) -> str | None:
+    try:
+        return _parse_ini_hints(ini_path)[0]
+    except OSError:
+        return None
+
+
 def _choose_best_ini(candidates: list[Path], root: Path) -> Path | None:
     if not candidates:
         return None
@@ -138,23 +147,31 @@ def _choose_best_ini(candidates: list[Path], root: Path) -> Path | None:
     return sorted(candidates, key=score, reverse=True)[0]
 
 
-def _guess_instance_root(root: Path, ini_path: Path | None, base_hint: str | None) -> Path | None:
-    hint_name = None
-    if base_hint:
-        try:
-            hint_name = Path(_normalize_slashes(base_hint)).name.lower()
-        except Exception:
-            hint_name = None
+def _hint_name(base_hint: str | None) -> str | None:
+    return Path(_normalize_slashes(base_hint)).name.lower() if base_hint else None
 
+
+def linked_instance(base_hint: str | None) -> Path | None:
+    """base_directory가 가리키는 폴더가 디스크에 있고 모드팩이면 그 폴더."""
+    if not base_hint or "%" in base_hint:
+        return None
+    base = Path(_normalize_slashes(base_hint))
+    return base if os.path.isdir(base / "mods") or os.path.isdir(base / "profiles") else None
+
+
+def _guess_instance_root(
+    root: Path, ini_path: Path | None, base_hint: str | None, is_other: Callable[[Path], bool]
+) -> Path | None:
+    hint_name = _hint_name(base_hint)
     candidates: list[Path] = [root]
-    for dirpath, dirnames, _filenames in _walk_dirs(root, max_depth=3):
+    for dirpath, dirnames, _filenames in walk_dirs(root, 3, is_other):
         for d in list(dirnames):
             candidates.append(dirpath / d)
 
     best: tuple[int, int, Path] | None = None
     for cand in candidates:
-        if not cand.is_dir():
-            continue
+        if not os.path.isdir(cand / "mods") and not os.path.isdir(cand / "profiles"):
+            continue  # downloads나 overwrite만 남은 폴더는 모드팩이 아니다
         score = 0
         if (cand / "mods").is_dir():
             score += 5
@@ -178,15 +195,24 @@ def _guess_instance_root(root: Path, ini_path: Path | None, base_hint: str | Non
         if best is None or metric > best:
             best = metric
 
-    if best:
+    # 전역 인스턴스는 INI가 AppData에 있고 모드는 base_directory가 가리키는 다른 폴더에 있을 수 있다.
+    # INI 옆에 모드가 있으면 복사한 모드팩이므로 그쪽이 먼저다.
+    linked = linked_instance(base_hint)
+    if best and (linked is None or (best[2] / "mods").is_dir() or not (linked / "mods").is_dir()):
         return best[2]
+    if linked:
+        return linked
+    if ini_path is None:
+        return root
+    here = ini_path.parent
+    if any((here / name).exists() for name in ("mods", "profiles", "ModOrganizer.exe")):
+        return here
+    return None  # INI가 있는 폴더를 모드팩으로 보면 멀쩡한 경로까지 그 폴더로 바꾸게 된다
 
-    if ini_path:
-        return ini_path.parent
-    return root
 
-
-def _find_game_path(root: Path, instance_root: Path | None, old_hint: str | None, edition: str) -> Path | None:
+def _find_game_path(
+    root: Path, instance_root: Path | None, old_hint: str | None, edition: str, is_other: Callable[[Path], bool]
+) -> Path | None:
     exe_names = {
         "sse": ("SkyrimSE.exe", "SkyrimSELauncher.exe"),
         "vr": ("SkyrimVR.exe", "SkyrimVRLauncher.exe"),
@@ -262,7 +288,7 @@ def _find_game_path(root: Path, instance_root: Path | None, old_hint: str | None
             return []
         exe_lower = {e.lower() for e in exes}
         hits: list[Path] = []
-        for dirpath, _dirnames, filenames in _walk_dirs(root, max_depth=5):
+        for dirpath, _dirnames, filenames in walk_dirs(root, 5, is_other):
             for f in filenames:
                 if f.lower() in exe_lower:
                     hits.append(dirpath)
@@ -290,7 +316,7 @@ def _find_game_path(root: Path, instance_root: Path | None, old_hint: str | None
     return sorted(found, key=score, reverse=True)[0]
 
 
-def _find_tool_root(root: Path, instance_root: Path | None) -> Path | None:
+def _find_tool_root(root: Path, instance_root: Path | None, is_other: Callable[[Path], bool]) -> Path | None:
     candidates: list[Path] = []
     for base in filter(None, [instance_root, instance_root.parent if instance_root else None, root]):
         for name in ("tools", "Tools", "TOOLS", "TOOL", "Tool", "tool"):
@@ -299,7 +325,7 @@ def _find_tool_root(root: Path, instance_root: Path | None) -> Path | None:
                 candidates.append(d)
 
     # scan for any directory literally named tools/tool (depth limited)
-    for dirpath, dirnames, _filenames in _walk_dirs(root, max_depth=3):
+    for dirpath, dirnames, _filenames in walk_dirs(root, 3, is_other):
         for d in dirnames:
             if d.lower() in {"tools", "tool"}:
                 candidates.append(dirpath / d)
@@ -335,7 +361,7 @@ def _find_tool_root(root: Path, instance_root: Path | None) -> Path | None:
 
     def count_hits(tool_dir: Path) -> tuple[int, int, int]:
         hits = 0
-        for _dirpath, _dirnames, filenames in _walk_dirs(tool_dir, max_depth=4):
+        for _dirpath, _dirnames, filenames in walk_dirs(tool_dir, max_depth=4):
             for f in filenames:
                 if f.lower() in known_lower:
                     hits += 1
@@ -351,8 +377,11 @@ def _find_tool_root(root: Path, instance_root: Path | None) -> Path | None:
     return best
 
 
-def discover_from_root(root: Path, edition: str = "sse") -> DiscoveredPaths:
-    """모드팩 폴더에서 INI/인스턴스/게임/Tools 경로를 찾는다. edition="auto"면 INI의 gameName으로 정한다."""
+def discover_from_root(root: Path, edition: str = "sse", ini_path: Path | None = None) -> DiscoveredPaths:
+    """모드팩 폴더에서 INI/인스턴스/게임/Tools 경로를 찾는다. edition="auto"면 INI의 gameName으로 정한다.
+
+    ini_path를 주면 INI를 찾지 않고 그것을 쓴다.
+    """
     # resolve() 대신 abspath: 8.3 짧은 경로/subst 드라이브 표기를 유지해 INI에 쓰는 경로가 섞이지 않게 한다.
     root = Path(os.path.abspath(root.expanduser()))
     warnings: list[str] = []
@@ -363,12 +392,12 @@ def discover_from_root(root: Path, edition: str = "sse") -> DiscoveredPaths:
         )
 
     ini_candidates: list[Path] = []
-    for dirpath, _dirnames, filenames in _walk_dirs(root, max_depth=3):
-        for f in filenames:
-            if f.lower() == "modorganizer.ini":
-                ini_candidates.append(dirpath / f)
-
-    ini_path = _choose_best_ini(ini_candidates, root)
+    if ini_path is None:
+        for dirpath, _dirnames, filenames in walk_dirs(root, max_depth=3):
+            for f in filenames:
+                if f.lower() == "modorganizer.ini":
+                    ini_candidates.append(dirpath / f)
+        ini_path = _choose_best_ini(ini_candidates, root)
     if ini_path is None:
         warnings.append("ModOrganizer.ini를 찾지 못했습니다(모드팩 루트를 올바르게 선택했는지 확인).")
 
@@ -386,15 +415,21 @@ def discover_from_root(root: Path, edition: str = "sse") -> DiscoveredPaths:
                 "ModOrganizer.ini가 여러 개 발견되어 하나를 자동 선택했습니다: " + str(ini_path)
             )
 
-    instance_root = _guess_instance_root(root, ini_path, base_hint)
+    def is_other(folder: Path) -> bool:
+        """이 INI와 상관없는 다른 MO2의 폴더. 그 안의 모드, 게임, 툴을 이 모드팩의 것으로 쓰면 안 된다."""
+        if ini_path is None or folder == ini_path.parent or folder.name.lower() == _hint_name(base_hint):
+            return False
+        return os.path.isfile(folder / "ModOrganizer.ini") and folder not in ini_path.parents
+
+    instance_root = _guess_instance_root(root, ini_path, base_hint, is_other)
     if instance_root is None:
         warnings.append("MO2 인스턴스 루트를 자동으로 찾지 못했습니다.")
 
-    game_path = _find_game_path(root, instance_root, game_hint, edition=edition)
+    game_path = _find_game_path(root, instance_root, game_hint, edition, is_other)
     if game_path is None:
         warnings.append("Stock Game(게임 루트)을 자동으로 찾지 못했습니다. (SkyrimSE.exe 탐지 실패)")
 
-    tool_root = _find_tool_root(root, instance_root)
+    tool_root = _find_tool_root(root, instance_root, is_other)
     if tool_root is None:
         warnings.append("tools 폴더를 자동으로 찾지 못했습니다.")
 

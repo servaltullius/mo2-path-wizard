@@ -9,6 +9,9 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
+
+from mo2_path_wizard import fileio
 
 _SRC = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -91,8 +94,6 @@ class TestInterruptedWrite(unittest.TestCase):
 
 class TestRetryAfterFailure(unittest.TestCase):
     def test_failed_tool_config_can_be_fixed_by_applying_again(self) -> None:
-        from unittest import mock
-
         from mo2_path_wizard import external
         from mo2_path_wizard.cli import main
         from mo2_path_wizard.patcher import PatchOptions, patch_modorganizer_ini
@@ -136,17 +137,21 @@ class TestRetryAfterFailure(unittest.TestCase):
 
 
     def test_tool_config_is_restored_when_the_ini_cannot_be_written(self) -> None:
-        from unittest import mock
-
         from mo2_path_wizard import patcher
 
-        for name, failed_file in (("_write_text_preserve", "ModOrganizer.ini"), ("write_backup", "ModOrganizer.ini.bak")):
-            with self.subTest(failed_file=failed_file), TemporaryDirectory() as td:
+        for name in ("write_file", "write_backup"):
+            with self.subTest(name=name), TemporaryDirectory() as td:
                 pack, ini = _pack(Path(td))
                 config = pack / "tools" / "BethINI" / "Bethini.ini"
                 config.write_bytes(b"sGamePath=D:\\Old\\Stock Game\\\r\n")
                 before = config.read_bytes(), ini.read_bytes()
-                with mock.patch.object(patcher, name, side_effect=PermissionError(13, "in use")):
+
+                def write(path: Path, data: bytes, real=getattr(patcher, name)) -> None:
+                    if path == ini:
+                        raise PermissionError(13, "in use", str(path))
+                    real(path, data)
+
+                with mock.patch.object(patcher, name, write):
                     report = patcher.patch_modorganizer_ini(
                         ini_path=ini, instance_root=None, game_path=None, tool_root=None, options=patcher.PatchOptions()
                     )
@@ -157,9 +162,6 @@ class TestRetryAfterFailure(unittest.TestCase):
 class TestBackup(unittest.TestCase):
     def test_two_programs_backing_up_at_once_keep_both_backups(self) -> None:
         import threading
-        from unittest import mock
-
-        from mo2_path_wizard import fileio
 
         both_ready = threading.Barrier(2)
 
@@ -192,12 +194,48 @@ class TestBackup(unittest.TestCase):
             self.assertEqual(contents, [b.read_bytes() for b in backups])
 
 
+class TestUndo(unittest.TestCase):
+    def _applied(self, folder: Path, *names: str) -> list[fileio.WrittenFile]:
+        files = [fileio.WrittenFile(folder / name, f"old {name}".encode(), f"new {name}".encode()) for name in names]
+        for file in files:
+            file.path.write_bytes(file.after)
+        return files
+
+    def test_everything_goes_back(self) -> None:
+        with TemporaryDirectory() as td:
+            files = self._applied(Path(td), "a", "b")
+            files[1].path.unlink()  # 적용한 뒤 지워진 파일도 되살린다
+            fileio.undo(files)
+            self.assertEqual([f.before for f in files], [f.path.read_bytes() for f in files])
+            self.assertEqual({"a", "b"}, {p.name for p in Path(td).iterdir()})
+
+    def test_later_content_is_backed_up_first(self) -> None:
+        with TemporaryDirectory() as td:
+            [file] = self._applied(Path(td), "a")
+            self.assertFalse(file.changed_since())
+            file.path.write_bytes(b"later")
+            self.assertTrue(file.changed_since())
+            fileio.undo([file])
+            self.assertEqual(file.before, file.path.read_bytes())
+            self.assertIn(b"later", [p.read_bytes() for p in Path(td).glob("a.bak*")])
+
+    def test_failure_leaves_every_file_as_it_was(self) -> None:
+        with TemporaryDirectory() as td:
+            files = self._applied(Path(td), "a", "b")
+            real = fileio.write_file
+
+            def write(path: Path, data: bytes) -> None:
+                if path.name == "b":
+                    raise PermissionError(13, "in use", str(path))
+                real(path, data)
+
+            with mock.patch.object(fileio, "write_file", write), self.assertRaises(OSError):
+                fileio.undo(files)
+            self.assertEqual([f.after for f in files], [f.path.read_bytes() for f in files])
+
+
 class TestWriteFile(unittest.TestCase):
     def test_failure_at_the_last_step_keeps_the_original(self) -> None:
-        from unittest import mock
-
-        from mo2_path_wizard import fileio
-
         with TemporaryDirectory() as td:
             path = Path(td) / "ModOrganizer.ini"
             path.write_bytes(b"old")

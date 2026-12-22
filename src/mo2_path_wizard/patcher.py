@@ -31,7 +31,7 @@ from .external import (
     read_text,
     write_change,
 )
-from .fileio import write_backup, write_file
+from .fileio import WrittenFile, write_backup, write_file
 from .paths import (
     Rule,
     apply_replacements,
@@ -102,7 +102,25 @@ class PatchReport:
     backups: tuple[Path, ...] = ()
     # 경로를 그대로 둔 폴더 가운데 이 모드팩의 원래 폴더일 수도 있는 것. 맞으면 PatchOptions.original_root로 알려 준다.
     original_candidates: tuple[str, ...] = ()
+    fixed: tuple[str, ...] = ()  # 값을 고친 기존 실행 항목의 제목
+    unchecked: tuple[str, ...] = ()  # 경로가 비었거나 절대 경로가 아니라 실행 파일이 있는지 모르는 항목의 제목
+    kept_packs: tuple[str, ...] = ()  # 다른 모드팩으로 보고 경로를 그대로 둔 폴더
+    unsolved: tuple[str, ...] = ()  # 고치지 못했거나 건너뛴 것의 설명. 위의 다른 항목에 든 것은 뺀다
+    base_change: tuple[str, str] | None = None  # (이전, 이후)
+    game_change: tuple[str, str] | None = None
+    other_changes: int = 0  # recentDirectories, Settings, Plugins에서 고친 값의 수
+    executable_count: int = 0
+    game_found: bool = True
+    unwritable: tuple[Path, ...] = ()  # 고쳐야 하지만 쓸 수 없는 파일. 있으면 적용에 실패한다
+    files: tuple[WrittenFile, ...] = ()  # 적용하면서 바꾼 파일
 
+
+class PlanChangedError(RuntimeError):
+    """확인받은 뒤에 파일이 바뀌어, 쓰려는 내용이 확인받은 내용과 다르다."""
+
+
+_KEPT_PACK = "다른 모드팩의 경로로 보고 그대로 둡니다: "
+_NO_GAME = "게임 루트(Stock Game)를 찾지 못해 gamePath는 바꾸지 않았습니다."
 
 _SECTION_RE = re.compile(r"^﻿?\[(?P<name>[^\]]+)\]\s*$")
 _CUSTOM_ENTRY_RE = re.compile(r"^(?P<idx>\d+)\\(?P<key>[^=]+)=(?P<value>.*)$")
@@ -121,10 +139,6 @@ def _read_text_preserve(path: Path) -> tuple[str, str]:
     text = raw.decode("utf-8", errors="surrogateescape")
     newline = "\r\n" if "\r\n" in text else "\n"
     return text, newline
-
-
-def _write_text_preserve(path: Path, text: str) -> None:
-    write_file(path, text.encode("utf-8", errors="surrogateescape"))
 
 
 def _strip_eol(line: str) -> str:
@@ -312,7 +326,7 @@ def _resolve_instance_root(ini_path: Path, old_base_dir: str | None) -> tuple[Pa
         return ini_dir, None
     return None, (
         "MO2 인스턴스 루트(mods/profiles가 있는 폴더)를 찾지 못했습니다. "
-        "전역 인스턴스라면 모드팩 폴더를 직접 지정해 주세요(--instance-root)."
+        "그 폴더를 '세부 설정'의 '인스턴스 루트'(명령줄은 --instance-root)에서 지정해 주세요."
     )
 
 
@@ -595,7 +609,7 @@ def _add_inferred_moves(
     for root in sorted(origin.other_packs):
         rules.extend(keep_rules(root))
     for root in sorted({m.old_root for m in (found if require_name_match else nearby)} & origin.other_packs):
-        note = f"다른 모드팩의 경로로 보고 그대로 둡니다: {root}"
+        note = _KEPT_PACK + root
         if note not in warnings:
             warnings.append(note)
     # 바깥(짧은) 루트부터 처리해야 '옮겨지는 옛 모드팩 안쪽인지'를 판단할 수 있다.
@@ -625,7 +639,7 @@ def _build_plan(
             if candidate.is_dir() and _has_game_exe(candidate, edition):
                 game_path = candidate
         if game_path is None:
-            warnings.append("게임 루트(Stock Game)를 찾지 못해 gamePath는 바꾸지 않았습니다.")
+            warnings.append(_NO_GAME)
     else:
         game_path, warn = _normalize_game_dir(game_path, edition)
         if warn:
@@ -797,6 +811,7 @@ def _new_entry_lines(idx: int, spec: ExecutableSpec, binary: Path, args: str) ->
 
 @dataclass
 class _ExeResult:
+    fixed: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
     not_found: list[str] = field(default_factory=list)
 
@@ -820,6 +835,7 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
     # 1) 기존 항목 갱신 — 줄 번호가 바뀌지 않도록 새 항목 추가보다 먼저 한다.
     for idx, kv in entries.items():
         title = kv.get("title", ("", -1))[0]
+        original_lines = [(line, ini.lines[line]) for _, line in kv.values()]
 
         binary_changed = False
         new_bin = kv["binary"][0] if "binary" in kv else ""
@@ -858,6 +874,9 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
                     new_args = qtini.quote_if_needed(preset)
             if new_args != old_args:
                 ini.set_line(line, f"{idx}\\arguments", new_args)
+
+        if any(ini.lines[line] != before for line, before in original_lines):
+            result.fixed.append(qtini.unescape_string(title) or f"{idx}번 항목")
 
     # 2) 누락 실행 파일 자동 추가 — 기존 항목 뒤(섹션 끝)에만 넣는다.
     if options.auto_add_missing:
@@ -908,11 +927,14 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
 _ABS_BINARY_RE = re.compile(r"^(?:[A-Za-z]:|//|\\\\)")
 
 
-def _missing_binaries(ini: _Ini) -> list[CustomExecutableEntry]:
+def _missing_binaries(ini: _Ini) -> tuple[list[CustomExecutableEntry], list[str]]:
+    """(실행 파일이 없는 항목, 확인할 수 없는 항목의 제목)"""
     out: list[CustomExecutableEntry] = []
+    unchecked: list[str] = []
     for idx, kv in _custom_entries(ini).items():
         binary = qtini.plain_text(kv.get("binary", ("", -1))[0])
         if not binary or not _ABS_BINARY_RE.match(binary):
+            unchecked.append(qtini.unescape_string(kv.get("title", ("", -1))[0]) or f"{idx}번 항목")
             continue
         try:
             exists = Path(normalize_slashes(binary)).is_file()
@@ -928,7 +950,7 @@ def _missing_binaries(ini: _Ini) -> list[CustomExecutableEntry]:
                     arguments=kv.get("arguments", ("", -1))[0].strip(),
                 )
             )
-    return sorted(out, key=lambda e: e.index)
+    return sorted(out, key=lambda e: e.index), unchecked
 
 
 # ---------------------------------------------------------------------------
@@ -978,8 +1000,6 @@ def _plan_external(ini: _Ini, plan: _Plan) -> list[ExternalChange]:
         change = plan_change(t, rules)
         if change is not None:
             changes.append(change)
-            if not is_writable(t.path):
-                plan.warnings.append(f"쓰기 권한이 없는 툴 설정 파일이 있어 이대로는 적용할 수 없습니다: {t.path}")
     return changes
 
 
@@ -1029,7 +1049,9 @@ def patch_modorganizer_ini(
     game_path: Path | None,
     tool_root: Path | None,
     options: PatchOptions,
+    confirmed: PatchReport | None = None,
 ) -> PatchReport:
+    """confirmed를 주면 그 검사 결과와 똑같은 내용일 때만 쓰고, 다르면 PlanChangedError를 낸다."""
     if not ini_path.exists():
         return PatchReport(ok=False, changed=False, summary=f"INI not found: {ini_path}", diff="")
 
@@ -1083,6 +1105,7 @@ def patch_modorganizer_ini(
     exe = _patch_custom_executables(ini, plan, options)
 
     # [recentDirectories], [Settings] *_directory, [Plugins]: 경로 치환만
+    other_changes = 0
     for section, key_filter in (
         ("recentDirectories", lambda k: k.endswith("\\directory")),
         ("Settings", lambda k: k in _INSTANCE_DIR_KEYS),
@@ -1094,14 +1117,20 @@ def patch_modorganizer_ini(
             new_value = _replace_paths(value, plan)
             if new_value != value:
                 ini.set_line(line, key, new_value)
+                other_changes += 1
 
     new_text = ini.text()
     ini_changed = new_text != original_text
     external = _plan_external(ini, plan) if options.external_configs else []
     if options.original_root and not any(mentions_path(text, options.original_root) for text in plan.texts):
         plan.warnings.append(f"원본으로 고른 폴더를 가리키는 경로가 없습니다: {to_posix(options.original_root)}")
+    targets = ([ini_path] if ini_changed else []) + [change.path for change in external]
+    unwritable = [path for path in targets if not is_writable(path)]
+    kept_packs = [w.removeprefix(_KEPT_PACK) for w in plan.warnings if w.startswith(_KEPT_PACK)]
+    unsolved = [w for w in plan.warnings if w != _NO_GAME and not w.startswith(_KEPT_PACK)]
+    plan.warnings.extend(f"쓰기 권한이 없는 파일이 있어 이대로는 적용할 수 없습니다: {path}" for path in unwritable)
     warnings = list(plan.warnings)
-    missing = _missing_binaries(ini)
+    missing, unchecked = _missing_binaries(ini)
 
     report_fields = dict(
         warnings=tuple(warnings),
@@ -1111,10 +1140,22 @@ def patch_modorganizer_ini(
         missing_binaries=tuple(missing),
         external=tuple(external),
         original_candidates=tuple(sorted(plan.origin.unsure)),
+        fixed=tuple(exe.fixed),
+        unchecked=tuple(unchecked),
+        kept_packs=tuple(kept_packs),
+        unsolved=tuple(unsolved),
+        base_change=base_change,
+        game_change=game_change,
+        other_changes=other_changes,
+        executable_count=len(_custom_entries(ini)),
+        game_found=plan.game_path is not None,
+        unwritable=tuple(unwritable),
     )
 
     if not ini_changed and not external:
-        lines = ["변경 없음: 이미 경로가 올바르거나(또는 자동 탐지 실패로) 적용할 변경이 없습니다."]
+        doubtful = missing or unchecked or unsolved or plan.origin.unsure or plan.game_path is None
+        reason = "자동으로 고칠 수 있는 경로가 없습니다." if doubtful else "경로가 이미 올바릅니다."
+        lines = [f"변경 없음: {reason}"]
         if missing:
             lines.append(f"- 실행 파일 없음: {', '.join(e.title or str(e.index) for e in missing)}")
         lines.extend(f"- warn: {w}" for w in warnings)
@@ -1143,10 +1184,13 @@ def patch_modorganizer_ini(
     if options.dry_run:
         return PatchReport(ok=True, changed=True, summary=summary, diff=diff, **report_fields)
 
+    if confirmed is not None and (diff, tuple(external)) != (confirmed.diff, confirmed.external):
+        raise PlanChangedError("확인하는 사이에 파일이 바뀌었습니다.")
+
     # INI를 마지막에 쓰고, 하나라도 못 쓰면 이미 쓴 것도 되돌린다. 일부만 새 위치를 가리키면
     # 다시 적용할 때 남은 옛 경로가 원본인지 다른 모드팩인지 구분할 수 없다.
     backups: list[Path] = []
-    written: list[tuple[ExternalChange, bytes]] = []
+    written: list[WrittenFile] = []
     write_errors: list[str] = []
     for change in external:
         try:
@@ -1155,25 +1199,31 @@ def patch_modorganizer_ini(
         except OSError as e:
             write_errors.append(f"툴 설정 파일을 쓰지 못함: {change.path} ({e})")
             continue
-        written.append((change, original))
+        written.append(WrittenFile(change.path, original, change.new_bytes))
         if bak:
             backups.append(bak)
 
     def failed(lines: list[str], errors: list[str]) -> PatchReport:
-        left: list[ExternalChange] = []
-        for change, original in written:
+        left: list[WrittenFile] = []
+        for file in written:
             try:
-                write_file(change.path, original)
+                write_file(file.path, file.before)
             except OSError as e:
-                errors.append(f"이미 고친 툴 설정 파일을 되돌리지 못함: {change.path} ({e})")
-                left.append(change)
-        report_fields["external"] = tuple(left)
+                errors.append(f"이미 고친 툴 설정 파일을 되돌리지 못함: {file.path} ({e})")
+                left.append(file)
+        report_fields["external"] = tuple(c for c in external if any(c.path == file.path for file in left))
         report_fields["warnings"] = tuple(warnings) + tuple(errors)
         lines += [f"- warn: {w}" for w in errors]
         if left:
             lines.append(f"- 이미 고친 툴 설정 파일: {len(left)}개")
         return PatchReport(
-            ok=False, changed=bool(left), summary="\n".join(lines), diff=diff, backups=tuple(backups), **report_fields
+            ok=False,
+            changed=bool(left),
+            summary="\n".join(lines),
+            diff=diff,
+            backups=tuple(backups),
+            files=tuple(left),
+            **report_fields,
         )
 
     if write_errors:
@@ -1188,10 +1238,14 @@ def patch_modorganizer_ini(
 
     if ini_changed:
         try:
+            before, after = (text.encode("utf-8", errors="surrogateescape") for text in (original_text, new_text))
             if options.backup:
-                backups.append(write_backup(ini_path, original_text.encode("utf-8", errors="surrogateescape")))
-            _write_text_preserve(ini_path, new_text)
+                backups.append(write_backup(ini_path, before))
+            write_file(ini_path, after)
+            written.append(WrittenFile(ini_path, before, after))
         except OSError as e:
             return failed([f"ModOrganizer.ini를 쓰지 못했습니다(파일은 그대로입니다): {e}"], [])
 
-    return PatchReport(ok=True, changed=True, summary=summary, diff=diff, backups=tuple(backups), **report_fields)
+    return PatchReport(
+        ok=True, changed=True, summary=summary, diff=diff, backups=tuple(backups), files=tuple(written), **report_fields
+    )
