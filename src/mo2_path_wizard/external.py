@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from . import qtini
+from .fileio import write_file
 from .paths import Rule, apply_replacements, find_absolute_paths, split_lines_keepends
 
 # 실행 파일 이름(소문자) -> (툴 이름, 실행 파일 폴더 기준 설정 파일 패턴들, 민감 정보 포함 여부)
@@ -34,6 +36,10 @@ _CONFIG_SPECS: dict[str, tuple[str, tuple[str, ...], bool]] = {
     "pandora behaviour engine.exe": ("Pandora", ("Settings.json",), False),
     "eslifier.exe": ("ESLifier", ("ESLifier_Data/settings.json",), False),
 }
+
+
+# Qt(QSettings)로 INI를 읽고 쓰는 툴. 값의 `,` `;`를 MO2와 같은 규칙으로 따옴표로 감싸야 한다.
+_QT_INI_TOOLS = frozenset({"Cathedral Assets Optimizer"})
 
 
 @dataclass(frozen=True)
@@ -149,6 +155,14 @@ def check_change(target: ExternalTarget, rules: list[Rule]) -> str | None:
     return None
 
 
+def _replace_line(line: str, rules: list[Rule], *, qt_ini: bool) -> str:
+    new = apply_replacements(line, rules)
+    if new == line or not qt_ini or "=" not in new:
+        return new
+    key, value = new.split("=", 1)
+    return f"{key}={qtini.quote_paths(value, {path for _, path in rules})}"
+
+
 def plan_change(target: ExternalTarget, rules: list[Rule]) -> ExternalChange | None:
     try:
         raw = target.path.read_bytes()
@@ -156,7 +170,7 @@ def plan_change(target: ExternalTarget, rules: list[Rule]) -> ExternalChange | N
     except (OSError, _UnsafeEncoding):
         return None
     old_lines = split_lines_keepends(text)
-    new_lines = [apply_replacements(line, rules) for line in old_lines]
+    new_lines = [_replace_line(line, rules, qt_ini=target.tool in _QT_INI_TOOLS) for line in old_lines]
     if new_lines == old_lines:
         return None
     pairs = [(a.rstrip("\r\n"), b.rstrip("\r\n")) for a, b in zip(old_lines, new_lines) if a != b]
@@ -182,8 +196,8 @@ def write_change(change: ExternalChange, *, backup: bool) -> Path | None:
         if bak.exists():
             ts = datetime.now().strftime("%Y%m%d-%H%M%S")
             bak = change.path.with_name(change.path.name + f".bak.{ts}")
-        bak.write_bytes(change.path.read_bytes())
-    change.path.write_bytes(change.new_bytes)
+        write_file(bak, change.path.read_bytes())
+    write_file(change.path, change.new_bytes)
     return bak
 
 

@@ -1,0 +1,205 @@
+"""쓰기가 도중에 실패하면 원본이 그대로 남고, 잘린 파일이나 임시 파일이 남지 않아야 한다."""
+
+import os
+import subprocess
+import sys
+import textwrap
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+_SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+# 파일 크기 제한으로 '쓰는 도중 공간 부족'을 실제로 일으킨다.
+_LIMITED_PATCH = textwrap.dedent(
+    """
+    import resource, sys
+    from pathlib import Path
+    from mo2_path_wizard.patcher import PatchOptions, patch_modorganizer_ini
+
+    limit = int(sys.argv[2])
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+    report = patch_modorganizer_ini(
+        ini_path=Path(sys.argv[1]), instance_root=None, game_path=None, tool_root=None, options=PatchOptions()
+    )
+    print(report.ok)
+    print(report.summary)
+    """
+)
+
+
+def _pack(base: Path) -> tuple[Path, Path]:
+    pack = base / "a-much-longer-folder-name-than-before"
+    exe = pack / "tools" / "BethINI" / "Bethini.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    (pack / "mods").mkdir()
+    ini = pack / "ModOrganizer.ini"
+    ini.write_bytes(
+        b"[customExecutables]\r\nsize=1\r\n1\\binary=D:/Old/tools/BethINI/Bethini.exe\r\n1\\title=BethINI\r\n"
+        b"[Settings]\r\nbase_directory=D:/Old\r\n"
+    )
+    return pack, ini
+
+
+@unittest.skipIf(os.name == "nt", "파일 크기 제한(RLIMIT_FSIZE)은 POSIX에만 있다")
+class TestInterruptedWrite(unittest.TestCase):
+    def _run_limited(self, ini: Path, limit: int) -> str:
+        done = subprocess.run(
+            [sys.executable, "-c", _LIMITED_PATCH, str(ini), str(limit)],
+            env={**os.environ, "PYTHONPATH": _SRC, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, done.returncode, done.stderr)
+        return done.stdout
+
+    def test_ini_is_intact_when_the_write_fails(self) -> None:
+        with TemporaryDirectory() as td:
+            _, ini = _pack(Path(td))
+            before = ini.read_bytes()
+            out = self._run_limited(ini, len(before))  # 백업은 들어가고 더 길어진 INI는 들어가지 않는다
+            self.assertTrue(out.startswith("False"), out)
+            self.assertIn("파일은 그대로입니다", out)
+            self.assertEqual(before, ini.read_bytes())
+            self.assertEqual({"ModOrganizer.ini", "ModOrganizer.ini.bak"}, {p.name for p in ini.parent.glob("*.ini*")})
+
+    def test_failed_backup_leaves_no_partial_backup(self) -> None:
+        with TemporaryDirectory() as td:
+            _, ini = _pack(Path(td))
+            before = ini.read_bytes()
+            out = self._run_limited(ini, len(before) - 1)
+            self.assertTrue(out.startswith("False"), out)
+            self.assertEqual(before, ini.read_bytes())
+            self.assertEqual(["ModOrganizer.ini"], [p.name for p in ini.parent.glob("*.ini*")])
+
+    def test_tool_config_is_intact_when_the_write_fails(self) -> None:
+        with TemporaryDirectory() as td:
+            pack, ini = _pack(Path(td))
+            config = pack / "tools" / "BethINI" / "Bethini.ini"
+            before = b"; keep\r\n" * 200 + b"sGamePath=D:\\Old\\Stock Game\\\r\n"
+            config.write_bytes(before)
+            out = self._run_limited(ini, len(before))
+            self.assertIn("툴 설정 파일을 쓰지 못함", out)
+            self.assertEqual(before, config.read_bytes())
+            self.assertEqual({"Bethini.ini", "Bethini.ini.bak"}, {p.name for p in config.parent.glob("*.ini*")})
+
+
+class TestRetryAfterFailure(unittest.TestCase):
+    def test_failed_tool_config_can_be_fixed_by_applying_again(self) -> None:
+        from unittest import mock
+
+        from mo2_path_wizard import external
+        from mo2_path_wizard.cli import main
+        from mo2_path_wizard.patcher import PatchOptions, patch_modorganizer_ini
+
+        with TemporaryDirectory() as td:
+            pack, ini = _pack(Path(td))
+            exe = pack / "tools" / "Synthesis" / "Synthesis.exe"
+            exe.parent.mkdir()
+            exe.write_bytes(b"")
+            locked = pack / "tools" / "BethINI" / "Bethini.ini"
+            other = exe.parent / "PipelineSettings.json"
+            locked.write_bytes(b"sGamePath=D:\\Old\\Stock Game\\\r\n")
+            other.write_bytes(b'{"dir": "D:\\\\Old\\\\mods"}')
+            before = ini.read_bytes()
+
+            def write(path: Path, data: bytes, real=external.write_file) -> None:
+                if path == locked:
+                    raise PermissionError(13, "in use", str(path))
+                real(path, data)
+
+            with mock.patch.object(external, "write_file", write):
+                report = patch_modorganizer_ini(
+                    ini_path=ini, instance_root=None, game_path=None, tool_root=None, options=PatchOptions(backup=False)
+                )
+                self.assertEqual(2, main(["--ini", str(ini), "--no-backup"]))
+            self.assertFalse(report.ok)
+            self.assertIn("다시 적용하면", report.summary)
+            self.assertEqual([other], [c.path for c in report.external])
+            self.assertEqual(before, ini.read_bytes())
+
+            report = patch_modorganizer_ini(
+                ini_path=ini, instance_root=None, game_path=None, tool_root=None, options=PatchOptions(backup=False)
+            )
+            self.assertTrue(report.ok, report.summary)
+            for path in (ini, locked, other):
+                self.assertNotIn(b"D:", path.read_bytes())
+
+
+class TestWriteFile(unittest.TestCase):
+    def test_failure_at_the_last_step_keeps_the_original(self) -> None:
+        from unittest import mock
+
+        from mo2_path_wizard import fileio
+
+        with TemporaryDirectory() as td:
+            path = Path(td) / "ModOrganizer.ini"
+            path.write_bytes(b"old")
+            with mock.patch.object(fileio.os, "replace", side_effect=PermissionError(13, "in use")):
+                with self.assertRaisesRegex(PermissionError, "다른 프로그램이 열고 있는"):
+                    fileio.write_file(path, b"new")
+            self.assertEqual(b"old", path.read_bytes())
+            self.assertEqual([path], list(Path(td).iterdir()))
+
+    @unittest.skipUnless(os.name == "nt", "열린 파일을 바꾸지 못하는 것은 Windows의 동작이다")
+    def test_file_opened_by_another_program_is_kept(self) -> None:
+        from mo2_path_wizard.fileio import write_file
+
+        with TemporaryDirectory() as td:
+            path = Path(td) / "ModOrganizer.ini"
+            path.write_bytes(b"old")
+            with path.open("rb"):
+                with self.assertRaisesRegex(PermissionError, "다른 프로그램이 열고 있는"):
+                    write_file(path, b"new")
+            self.assertEqual(b"old", path.read_bytes())
+            self.assertEqual([path], list(Path(td).iterdir()))
+
+    def test_replaces_content_and_creates_new_files(self) -> None:
+        from mo2_path_wizard.fileio import write_file
+
+        with TemporaryDirectory() as td:
+            path = Path(td) / "ModOrganizer.ini"
+            for data in (b"first", b"second, longer", b""):
+                write_file(path, data)
+                self.assertEqual(data, path.read_bytes())
+            self.assertEqual([path], list(Path(td).iterdir()))
+
+    def test_read_only_file_is_not_replaced(self) -> None:
+        import stat
+
+        from mo2_path_wizard.fileio import write_file
+
+        if os.name != "nt" and os.geteuid() == 0:
+            self.skipTest("root는 읽기 전용 파일도 쓸 수 있다")
+        with TemporaryDirectory() as td:
+            path = Path(td) / "ModOrganizer.ini"
+            path.write_bytes(b"old")
+            path.chmod(stat.S_IREAD)
+            try:
+                with self.assertRaises(PermissionError):
+                    write_file(path, b"new")
+                self.assertEqual(b"old", path.read_bytes())
+                self.assertEqual([path], list(Path(td).iterdir()))
+            finally:
+                path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    @unittest.skipIf(os.name == "nt", "심볼릭 링크와 권한 비트는 POSIX에서 확인한다")
+    def test_symlink_and_mode_are_kept(self) -> None:
+        from mo2_path_wizard.fileio import write_file
+
+        with TemporaryDirectory() as td:
+            real = Path(td) / "real.ini"
+            real.write_bytes(b"old")
+            real.chmod(0o640)
+            link = Path(td) / "ModOrganizer.ini"
+            link.symlink_to(real)
+            write_file(link, b"new")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(b"new", real.read_bytes())
+            self.assertEqual(0o640, real.stat().st_mode & 0o777)
+
+
+if __name__ == "__main__":
+    unittest.main()

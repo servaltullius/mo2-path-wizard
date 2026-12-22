@@ -23,6 +23,7 @@ from pathlib import Path
 from . import qtini
 from .executables import DEFAULT_EXECUTABLE_SPECS, ExecutableSpec, _FileIndex, locate_executable
 from .external import ExternalChange, check_change, find_config_targets, plan_change, read_paths, write_change
+from .fileio import write_file
 from .paths import (
     Rule,
     apply_replacements,
@@ -30,6 +31,7 @@ from .paths import (
     find_absolute_paths,
     is_under,
     normalize_slashes,
+    path_forms,
     same_path_text,
     split_lines_keepends,
     split_segments,
@@ -106,7 +108,7 @@ def _read_text_preserve(path: Path) -> tuple[str, str]:
 
 
 def _write_text_preserve(path: Path, text: str) -> None:
-    path.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+    write_file(path, text.encode("utf-8", errors="surrogateescape"))
 
 
 def _strip_eol(line: str) -> str:
@@ -254,8 +256,8 @@ def inspect_custom_executables(ini_path: Path) -> tuple[CustomExecutableEntry, .
             CustomExecutableEntry(
                 index=parsed_idx,
                 title=values.get("title", ("", -1))[0].strip(),
-                binary=values.get("binary", ("", -1))[0].strip(),
-                working_directory=values.get("workingDirectory", ("", -1))[0].strip(),
+                binary=qtini.plain_text(values.get("binary", ("", -1))[0]),
+                working_directory=qtini.plain_text(values.get("workingDirectory", ("", -1))[0]),
                 arguments=values.get("arguments", ("", -1))[0].strip(),
             )
         )
@@ -454,6 +456,14 @@ class _Plan:
     anchors: list[Path]
     warnings: list[str]
 
+    def new_roots(self) -> set[str]:
+        """새 위치를 나타내는 경로들의 모든 표기."""
+        roots = {new for _, new in self.rules}
+        for path in (self.instance_root, self.game_path, self.tool_root):
+            if path is not None:
+                roots.update(path_forms(path))
+        return roots
+
 
 def _collect_ini_paths(ini: _Ini, old_base_dir: str | None, old_game: str | None) -> list[str]:
     paths: list[str] = [p for p in (old_base_dir, old_game) if p and "%" not in p]
@@ -629,6 +639,11 @@ def _render_args_override(title: str, template: str, ctx: ArgContext, tool_root:
     return _escape_qsettings(rendered)
 
 
+def _replace_paths(raw: str, plan: _Plan) -> str:
+    """기존 값의 경로를 바꾼다. 새 경로에 `,` `;`가 있으면 Qt가 한 경로로 읽도록 따옴표로 감싼다."""
+    return qtini.quote_paths(apply_replacements(raw, plan.rules), plan.new_roots())
+
+
 def _is_pandora_value(value: str) -> bool:
     return "pandora" in value.strip().lower()
 
@@ -683,14 +698,14 @@ def _new_entry_lines(idx: int, spec: ExecutableSpec, binary: Path, args: str) ->
         return "true" if v else "false"
 
     return [
-        f"{idx}\\arguments={args}",
-        f"{idx}\\binary={to_posix(binary)}",
+        f"{idx}\\arguments={qtini.quote_if_needed(args)}",
+        f"{idx}\\binary={qtini.quote_if_needed(to_posix(binary))}",
         f"{idx}\\hide={b(spec.hide)}",
         f"{idx}\\ownicon={b(spec.ownicon)}",
         f"{idx}\\steamAppID={spec.steam_app_id}",
         f"{idx}\\title={spec.title}",
         f"{idx}\\toolbar={b(spec.toolbar)}",
-        f"{idx}\\workingDirectory={to_posix(binary.parent)}",
+        f"{idx}\\workingDirectory={qtini.quote_if_needed(to_posix(binary.parent))}",
     ]
 
 
@@ -724,28 +739,29 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
         new_bin = kv["binary"][0] if "binary" in kv else ""
         if "binary" in kv:
             old_bin, line = kv["binary"]
-            new_bin = apply_replacements(old_bin, plan.rules)
+            binary_changed = apply_replacements(old_bin, plan.rules) != old_bin
+            new_bin = _replace_paths(old_bin, plan)
             if new_bin != old_bin:
                 ini.set_line(line, f"{idx}\\binary", new_bin)
-                binary_changed = True
 
         if "workingDirectory" in kv:
             old_wd, line = kv["workingDirectory"]
-            new_wd = apply_replacements(old_wd, plan.rules)
+            new_wd = _replace_paths(old_wd, plan)
             # 비어 있으면 binary가 옮겨진 경우에만 채운다(불필요한 변경 방지)
             if not new_wd.strip() and binary_changed and new_bin.strip():
-                new_wd = "/".join(normalize_slashes(new_bin).split("/")[:-1])
+                folder = normalize_slashes(qtini.plain_text(new_bin)).rpartition("/")[0]
+                new_wd = qtini.quote_if_needed(folder)
             if new_wd != old_wd:
                 ini.set_line(line, f"{idx}\\workingDirectory", new_wd)
 
         if "arguments" in kv:
             old_args, line = kv["arguments"]
-            new_args = apply_replacements(old_args, plan.rules)
+            new_args = _replace_paths(old_args, plan)
             override_tmpl = options.args_overrides.get(title.strip().lower())
             if override_tmpl:
                 override = _render_args_override(title, override_tmpl, arg_ctx, plan.tool_root)
                 if override is not None:
-                    new_args = override
+                    new_args = qtini.quote_if_needed(override)
             elif (
                 options.apply_arg_presets
                 and (options.overwrite_existing_args or not old_args.strip())
@@ -753,7 +769,7 @@ def _patch_custom_executables(ini: _Ini, plan: _Plan, options: PatchOptions) -> 
             ):
                 preset = arg_preset_for(title, new_bin, arg_ctx)
                 if preset is not None:
-                    new_args = preset
+                    new_args = qtini.quote_if_needed(preset)
             if new_args != old_args:
                 ini.set_line(line, f"{idx}\\arguments", new_args)
 
@@ -809,7 +825,7 @@ _ABS_BINARY_RE = re.compile(r"^(?:[A-Za-z]:|//|\\\\)")
 def _missing_binaries(ini: _Ini) -> list[CustomExecutableEntry]:
     out: list[CustomExecutableEntry] = []
     for idx, kv in _custom_entries(ini).items():
-        binary = kv.get("binary", ("", -1))[0].strip()
+        binary = qtini.plain_text(kv.get("binary", ("", -1))[0])
         if not binary or not _ABS_BINARY_RE.match(binary):
             continue
         try:
@@ -822,7 +838,7 @@ def _missing_binaries(ini: _Ini) -> list[CustomExecutableEntry]:
                     index=_parse_int(idx) or 0,
                     title=kv.get("title", ("", -1))[0].strip(),
                     binary=binary,
-                    working_directory=kv.get("workingDirectory", ("", -1))[0].strip(),
+                    working_directory=qtini.plain_text(kv.get("workingDirectory", ("", -1))[0]),
                     arguments=kv.get("arguments", ("", -1))[0].strip(),
                 )
             )
@@ -835,7 +851,8 @@ def _missing_binaries(ini: _Ini) -> list[CustomExecutableEntry]:
 
 
 def _plan_external(ini: _Ini, plan: _Plan) -> list[ExternalChange]:
-    exes: list[Path] = [Path(normalize_slashes(b.strip())) for _, b in _iter_custom_values(ini, "binary") if b.strip()]
+    binaries = [qtini.plain_text(b) for _, b in _iter_custom_values(ini, "binary")]
+    exes: list[Path] = [Path(normalize_slashes(b)) for b in binaries if b]
     index = _FileIndex()
     for spec in DEFAULT_EXECUTABLE_SPECS:
         found = locate_executable(spec, instance_root=plan.instance_root, tool_root=plan.tool_root, index=index)
@@ -975,7 +992,7 @@ def patch_modorganizer_ini(
         for line, key, value in list(ini.items(section)):
             if not key_filter(key):
                 continue
-            new_value = apply_replacements(value, plan.rules)
+            new_value = _replace_paths(value, plan)
             if new_value != value:
                 ini.set_line(line, key, new_value)
 
@@ -1024,28 +1041,10 @@ def patch_modorganizer_ini(
     if options.dry_run:
         return PatchReport(ok=True, changed=True, summary=summary, diff=diff, **report_fields)
 
+    # INI를 마지막에 쓴다. 툴 설정을 쓰다 실패해도 INI에 옛 위치가 남아 있어, 다시 적용하면 이어서 고칠 수 있다.
     backups: list[Path] = []
-    if ini_changed:
-        try:
-            if options.backup:
-                bak = ini_path.with_name(ini_path.name + ".bak")
-                if bak.exists():
-                    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-                    bak = ini_path.with_name(ini_path.name + f".bak.{ts}")
-                bak.write_bytes(original_text.encode("utf-8", errors="surrogateescape"))
-                backups.append(bak)
-            _write_text_preserve(ini_path, new_text)
-        except OSError as e:
-            return PatchReport(
-                ok=False,
-                changed=False,
-                summary=f"ModOrganizer.ini를 쓰지 못했습니다(파일은 그대로입니다): {e}",
-                diff=diff,
-                **report_fields,
-            )
-
-    write_errors: list[str] = []
     written: list[ExternalChange] = []
+    write_errors: list[str] = []
     for change in external:
         try:
             bak = write_change(change, backup=options.backup)
@@ -1055,9 +1054,36 @@ def patch_modorganizer_ini(
         written.append(change)
         if bak:
             backups.append(bak)
+    report_fields["external"] = tuple(written)
+
+    def failed(lines: list[str]) -> PatchReport:
+        if written:
+            lines.append(f"- 이미 고친 툴 설정 파일: {len(written)}개")
+        return PatchReport(
+            ok=False, changed=bool(written), summary="\n".join(lines), diff=diff, backups=tuple(backups), **report_fields
+        )
+
     if write_errors:
-        summary += "".join(f"\n- warn: {w}" for w in write_errors)
         report_fields["warnings"] = tuple(warnings) + tuple(write_errors)
-        report_fields["external"] = tuple(written)
+        return failed(
+            [
+                "툴 설정 파일을 모두 고치지 못해 ModOrganizer.ini는 고치지 않았습니다.",
+                "그 파일을 쓰는 프로그램을 닫고 다시 적용하면 이어서 고칩니다(툴 설정 파일 고치기를 끄면 INI만 고칩니다).",
+                *(f"- warn: {w}" for w in write_errors),
+            ]
+        )
+
+    if ini_changed:
+        try:
+            if options.backup:
+                bak = ini_path.with_name(ini_path.name + ".bak")
+                if bak.exists():
+                    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    bak = ini_path.with_name(ini_path.name + f".bak.{ts}")
+                _write_text_preserve(bak, original_text)
+                backups.append(bak)
+            _write_text_preserve(ini_path, new_text)
+        except OSError as e:
+            return failed([f"ModOrganizer.ini를 쓰지 못했습니다(파일은 그대로입니다): {e}"])
 
     return PatchReport(ok=True, changed=True, summary=summary, diff=diff, backups=tuple(backups), **report_fields)

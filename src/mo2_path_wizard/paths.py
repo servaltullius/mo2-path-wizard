@@ -9,6 +9,7 @@ INI/JSON/XML 어디에 들어 있든 같은 규칙으로 치환할 수 있도록
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 Rule = tuple[str, str]
@@ -58,6 +59,13 @@ def is_under(path: str, root: str) -> bool:
     return bool(r) and p[: len(r)] == r
 
 
+def path_forms(path: Path | str) -> tuple[str, str, str]:
+    """한 경로의 세 가지 표기(escaped, posix, windows)."""
+    posix = normalize_slashes(str(path)).rstrip("/")
+    windows = posix.replace("/", "\\")
+    return escape_backslashes(windows), posix, windows
+
+
 def build_replacements(old_path: str, new_path: str) -> list[Rule]:
     old_posix = normalize_slashes(old_path).rstrip("/")
     new_posix = normalize_slashes(new_path).rstrip("/")
@@ -66,13 +74,7 @@ def build_replacements(old_path: str, new_path: str) -> list[Rule]:
     # 드라이브 루트(D:/)는 규칙이 "D:"만 남아 xEdit의 -D: 같은 인자까지 바꿔 버리므로 다루지 않는다.
     if len(split_segments(old_posix)) < 2:
         return []
-    old_win = old_posix.replace("/", "\\")
-    new_win = new_posix.replace("/", "\\")
-    return [
-        (escape_backslashes(old_win), escape_backslashes(new_win)),
-        (old_posix, new_posix),
-        (old_win, new_win),
-    ]
+    return list(zip(path_forms(old_posix), path_forms(new_posix)))
 
 
 _BOUNDARY_CHARS = frozenset('/\\"\'()[]{}<>,;|\r\n')
@@ -100,6 +102,27 @@ def _has_start_boundary(value: str, index: int) -> bool:
     return not (prev.isalnum() or prev in "/\\._~")
 
 
+def _matches_path(value: str, index: int, path: str) -> bool:
+    """value의 index에서 path가 시작하고 경로 경계에서 끝나는지(대소문자 무시)."""
+    end = index + len(path)
+    return value[index:end].lower() == path.lower() and _has_end_boundary(value, end)
+
+
+def path_spans(value: str, paths: Iterable[str]) -> list[tuple[int, int]]:
+    """value 안에서 paths가 경로 경계에 맞게 나타나는 구간들."""
+    spans: list[tuple[int, int]] = []
+    for path in paths:
+        for i in range(len(value) - len(path) + 1):
+            if _has_start_boundary(value, i) and _matches_path(value, i, path):
+                spans.append((i, i + len(path)))
+    return spans
+
+
+def _extends_name(old: str, new: str) -> bool:
+    """new가 old와 같은 자리에 있고 폴더 이름만 더 긴지(예: D:/Pack -> D:/Pack, v2)."""
+    return new.lower().startswith(old.lower()) and new[len(old)] not in "/\\"
+
+
 def apply_replacements(value: str, replacements: list[Rule]) -> str:
     """경로 경계에서만, 한 번에(single pass) 치환한다.
 
@@ -107,6 +130,7 @@ def apply_replacements(value: str, replacements: list[Rule]) -> str:
       (새 경로가 옛 경로를 포함할 때 .../Pack/Pack/Pack 처럼 중복 치환되는 문제 방지).
     - Windows 경로이므로 대소문자를 구분하지 않는다.
     - 같은 옛 경로 규칙이 여러 개면 먼저 추가된 규칙이 우선한다.
+    - 폴더 이름 뒤에 말만 붙인 이동이면, 이미 새 경로인 곳은 그대로 둔다.
     """
     rules: list[tuple[str, str, str]] = []
     seen: set[str] = set()
@@ -127,11 +151,15 @@ def apply_replacements(value: str, replacements: list[Rule]) -> str:
     while i < n:
         if value[i].lower() in first_chars and _has_start_boundary(value, i):
             for old, old_l, new in rules:
-                end = i + len(old)
-                if value[i:end].lower() == old_l and _has_end_boundary(value, end):
+                if not _matches_path(value, i, old_l):
+                    continue
+                if _extends_name(old, new) and _matches_path(value, i, new):
+                    out.append(value[i : i + len(new)])
+                    i += len(new)
+                else:
                     out.append(new)
-                    i = end
-                    break
+                    i += len(old)
+                break
             else:
                 out.append(value[i])
                 i += 1
